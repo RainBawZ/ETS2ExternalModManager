@@ -1,4 +1,22 @@
+<# ::
 @echo off
-:: EncodedCommand - Decodes to:
-:: $f="$HOME\Documents\Euro Truck Simulator 2\mod\ETS2ExtModMan.ps1";Try{Unblock-File $f -EA 1;"[1;32mSuccess: '$f' unblocked"}Catch{"[1;31mFailed: $($_.Exception.Message)"}'[0m';[Void][Console]::ReadKey()
-pwsh -c "saps pwsh '-nol -nop -e JABmAD0AIgAkAEgATwBNAEUAXABEAG8AYwB1AG0AZQBuAHQAcwBcAEUAdQByAG8AIABUAHIAdQBjAGsAIABTAGkAbQB1AGwAYQB0AG8AcgAgADIAXABtAG8AZABcAEUAVABTADIARQB4AHQATQBvAGQATQBhAG4ALgBwAHMAMQAiADsAVAByAHkAewBVAG4AYgBsAG8AYwBrAC0ARgBpAGwAZQAgACQAZgAgAC0ARQBBACAAMQA7ACIAGwBbADEAOwAzADIAbQBTAHUAYwBjAGUAcwBzADoAIAAnACQAZgAnACAAdQBuAGIAbABvAGMAawBlAGQAIgB9AEMAYQB0AGMAaAB7ACIAGwBbADEAOwAzADEAbQBGAGEAaQBsAGUAZAA6ACAAJAAoACQAXwAuAEUAeABjAGUAcAB0AGkAbwBuAC4ATQBlAHMAcwBhAGcAZQApACIAfQAnABsAWwAwAG0AJwA7AFsAVgBvAGkAZABdAFsAQwBvAG4AcwBvAGwAZQBdADoAOgBSAGUAYQBkAEsAZQB5ACgAKQA=' -Verb RunAs"
+pwsh -Command "Invoke-Expression (Get-Content '%~f0' -Raw); Invoke-Expression (FixStartupCrash -File '%~f1')"
+goto :eof
+#>
+
+Function FixStartupCrash {
+	Param (
+        [ValidateScript({$_.Exists})]
+        [IO.FileInfo]$File
+    )
+    Try {
+        Unblock-File $File -ErrorAction Stop
+        Write-Host "`e[1;32mSuccess: '$File' unblocked."
+    }
+    Catch {Write-Host "`e[1;31mFailed: $($_.Exception.Message)"}
+    Write-Host "`e[0m"
+    If ([Environment]::UserInteractive) {
+        Try     {[Void][Console]::ReadKey($True)}
+        Finally {Exit}
+    }
+}
