@@ -6,6 +6,7 @@ goto :eof
 
 Function FixStartupCrash {
     Param ([String]$File)
+    Write-Host "`n`n`n"
 
     Try {
         If ([String]::IsNullOrWhiteSpace($File)) {Throw [IO.FileNotFoundException]::New('No file specified.')}
