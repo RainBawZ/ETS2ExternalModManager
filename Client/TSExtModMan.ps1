@@ -1,4 +1,4 @@
-#STR_version=4.0.5;
+#STR_version=4.1.0;
 #STR_profile=***GAME_PROFILE_PLACEHOLDER***;
 #NUM_start=0;
 #NUM_validatesteam=0;
@@ -19,6 +19,7 @@
 #PERSIST_END
 
 #***GAME_PROFILE_PLACEHOLDER***
+
 #region License
 <#
     MIT License
@@ -47,14 +48,12 @@
 #Requires -Version 7
 
 # TODO: Implement ANSI text formatting                                 ### In progress - ANSI subsystem implemented, gradually replacing calls to Write-HostX, Write-HostFancy, etc.
-# TODO: Add cross-platform (Windows/Linux) compatibility               ### Planning phase. Separate script?
 # TODO: Add core mod management (ReShade, Snowymoon - DLL/"hook" mods) ### Is it really needed?
 # TODO: Implement Test-GameConfiguration                               ### In progress: Get-GameConfig, Set-GameConfig and New-GameConfigValues implemented thus far
 # TODO: Fix self-restart                                               ### Figure out why it doesn't work first
 # TODO: Improve GUI/Form functionality and layout                      ### Man, a feature-complete GUI - in a PowerShell script... Wouldn't that be something..
 
 #region Initialization
-
 Param (
     [Parameter(Position = 0)][String]$InputParam,
     [ValidateSet('ETS2', 'ATS')][String]$_Game
@@ -105,7 +104,8 @@ If (!$PSBoundParameters.ContainsKey('InputParam')) {
             {$_ -In 'ETS2', 'ATS'} {[String]$T__Game = $_; Break}
 
             Default {
-                [String]$T__OsDependentPattern = ('(?<=\\Documents\\)[ \w]+(?=\\?)', '(?<=\/home\/)[ \w]+(?=\/?)')[$Env:Os -NotMatch 'Windows']
+                # Windows: ...\Documents\<Game>\mod | Linux (native or Proton prefix): .../<Game>/mod
+                [String]$T__OsDependentPattern = ('(?<=[/\\])(?:Euro Truck Simulator 2|American Truck Simulator)(?=[/\\]mod[/\\]?$)', '(?<=\\Documents\\)[ \w]+(?=\\?)')[[Int]$IsWindows]
                 [String]$T__Game = ([Regex]::Match($PSScriptRoot, $T__OsDependentPattern).Value -Split ' ' | ForEach-Object {$_[0]}) -Join ''
 
                 If ($T__Game -NotIn 'ETS2', 'ATS') {
@@ -113,10 +113,10 @@ If (!$PSBoundParameters.ContainsKey('InputParam')) {
                     Write-Host -NoNewline -ForegroundColor Red 'Failed to auto-detect sim name. '
                     Write-Host -NoNewline 'Select manually [0: ETS2 | 1: ATS | ESC: Exit]'
                     
-                    [Void][ConsoleHelper]::FlushConsoleInputBuffer([ConsoleHelper]::GetStdHandle([ConsoleHelper]::STD_INPUT_HANDLE))
+                    Try {While ([Console]::KeyAvailable) {[Void][Console]::ReadKey($True)}} Catch {}
 
                     Do {
-                        If ($Null -ne $T__In) {[Console]::Beep(700, 250)}
+                        If ($Null -ne $T__In) {Try {[Console]::Beep(700, 250)} Catch {Write-Host -NoNewline "`a"}}
                         [Byte]$T__In = [Int][Console]::ReadKey($True).Key
                         If ($T__In -eq 27) {Exit}
                     } Until ($T__In -In [Byte[]][Char[]]'01')
@@ -194,6 +194,196 @@ Function Sync-Ets2ModRepo {
     }
     #endregion
 
+    #region Invoke-Beep
+    Function Invoke-Beep {
+        [CmdletBinding()]
+        [OutputType([Void])]
+
+        Param ([UInt16]$Frequency = 1000, [UInt16]$Duration = 150)
+
+        # [Console]::Beep is unsupported outside Windows - the terminal bell (BEL) is the closest equivalent
+        If ($IsWindows) {[Console]::Beep($Frequency, $Duration)}
+        Else            {[Console]::Write("`a")}
+    }
+    #endregion
+
+    #region Remove-UnknownColors
+    Function Remove-UnknownColors {
+        [CmdletBinding()]
+        [OutputType([Void])]
+
+        Param ([Parameter(Mandatory, Position = 0)][Hashtable]$Splat)
+
+        # Linux terminals report their default colors as -1 (unknown). Dropping the key keeps the terminal's own color.
+        ForEach ($Key in 'ForegroundColor', 'BackgroundColor') {
+            If ($Splat.ContainsKey($Key) -And ![Enum]::IsDefined([ConsoleColor], [Int]$Splat[$Key])) {$Splat.Remove($Key)}
+        }
+    }
+    #endregion
+
+    #region Clear-InputBuffer
+    Function Clear-InputBuffer {
+        [CmdletBinding()]
+        [OutputType([Void])]
+
+        Param ()
+
+        Try {
+            If ($IsWindows) {[Void][ConsoleHelper]::FlushConsoleInputBuffer([ConsoleHelper]::GetStdHandle([ConsoleHelper]::STD_INPUT_HANDLE))}
+            Else            {While ([Console]::KeyAvailable) {[Void][Console]::ReadKey($True)}}
+        }
+        Catch {Write-Log WARN "Failed to flush the console input buffer: $($_.Exception.Message)"}
+    }
+    #endregion
+
+    #region Test-GameRunning
+    Function Test-GameRunning {
+        [CmdletBinding()]
+        [OutputType([Bool])]
+
+        Param ()
+
+        # Wine/Proton processes are listed with their '.exe' extension
+        [String[]]$ProcessNames = (Get-Process -ErrorAction SilentlyContinue).Name -Replace '\.exe$', ''
+
+        Return $ProcessNames -Contains $Global:GameProcess
+    }
+    #endregion
+
+    #region Open-External
+    Function Open-External {
+        [CmdletBinding()]
+        [OutputType([Void])]
+
+        Param ([Parameter(Mandatory, Position = 0)][String]$Target)
+
+        If ($IsWindows) {
+            If ([IO.File]::Exists($Target)) {Invoke-Item $Target}
+            Else                            {Start-Process $Target}
+            Return
+        }
+
+        [Collections.Generic.List[String[]]]$Launchers = [Collections.Generic.List[String[]]]::New()
+
+        If ($Target -Match '^steam://') {
+            $Launchers.Add(@('steam'))
+            If ([IO.Directory]::Exists("$HOME/.var/app/com.valvesoftware.Steam")) {$Launchers.Add(@('flatpak', 'run', 'com.valvesoftware.Steam'))}
+        }
+        $Launchers.Add(@('xdg-open'))
+        $Launchers.Add(@('gio', 'open'))
+
+        ForEach ($Launcher in $Launchers) {
+            [Management.Automation.ApplicationInfo]$Command = Get-Command $Launcher[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            If (!$Command) {Continue}
+
+            Try {
+                # Detached background launch with the launcher's output discarded (Start-Process refuses identical stdout/stderr redirect targets)
+                [String[]]$LauncherArgs = @($Launcher | Select-Object -Skip 1) + $Target
+                & /bin/sh -c '"$@" >/dev/null 2>&1 &' sh $Command.Source $LauncherArgs
+                Write-Log INFO "Opened '$Target' using '$($Launcher -Join ' ')'."
+                Return
+            }
+            Catch {Write-Log WARN "Failed to open '$Target' using '$($Launcher -Join ' ')': $($_.Exception.Message)"}
+        }
+        Write-Log WARN "No application available to open '$Target'."
+    }
+    #endregion
+
+    #region Show-MessageBox
+    Function Show-MessageBox {
+        [CmdletBinding()]
+        [OutputType([Void])]
+
+        Param (
+            [Parameter(Mandatory, Position = 0)][String]$Text,
+            [Parameter(Mandatory, Position = 1)][String]$Title,
+            [ValidateSet('Information', 'Error')][String]$Icon = 'Information'
+        )
+
+        If ($IsWindows) {
+            [Void][Windows.MessageBox]::Show($Text, $Title, 0, (64, 16)[$Icon -eq 'Error'])
+            Return
+        }
+
+        Write-Host
+        Write-Host -ForegroundColor (('Green', 'Red')[$Icon -eq 'Error']) "[ $Title ]"
+        Write-Host $Text
+        [Void](Read-KeyPress 'Press any key to continue...' -Clear)
+        Clear-Host
+    }
+    #endregion
+
+    #region Find-LinuxSteamRoot
+    Function Find-LinuxSteamRoot {
+        [CmdletBinding()]
+        [OutputType([IO.DirectoryInfo])]
+
+        Param ()
+
+        [String]$DataHome = ($Env:XDG_DATA_HOME, "$HOME/.local/share")[[String]::IsNullOrWhiteSpace($Env:XDG_DATA_HOME)]
+        [String[]]$Candidates = @(
+            "$HOME/.steam/steam",
+            "$HOME/.steam/root",
+            "$DataHome/Steam",
+            "$HOME/.steam/debian-installation",
+            "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam",
+            "$HOME/.var/app/com.valvesoftware.Steam/.steam/steam",
+            "$HOME/snap/steam/common/.local/share/Steam"
+        )
+
+        # Prefer a full installation (library data + login data) over a bare directory
+        ForEach ($Candidate in $Candidates) {
+            If ([IO.Directory]::Exists("$Candidate/steamapps") -And [IO.File]::Exists("$Candidate/config/loginusers.vdf")) {Return [IO.DirectoryInfo]$Candidate}
+        }
+        ForEach ($Candidate in $Candidates) {
+            If ([IO.Directory]::Exists("$Candidate/steamapps")) {Return [IO.DirectoryInfo]$Candidate}
+        }
+    }
+    #endregion
+
+    #region Get-GameUserDirectory
+    Function Get-GameUserDirectory {
+        [CmdletBinding()]
+        [OutputType([String])]
+
+        Param (
+            [Parameter(Mandatory, Position = 0)][String]$GameName,
+            [Parameter(Mandatory, Position = 1)][UInt32]$AppId
+        )
+
+        If ($IsWindows) {Return [IO.Path]::Combine([Environment]::GetFolderPath('MyDocuments'), $GameName)}
+
+        [String]$DataHome = ($Env:XDG_DATA_HOME, "$HOME/.local/share")[[String]::IsNullOrWhiteSpace($Env:XDG_DATA_HOME)]
+        [Collections.Generic.List[String]]$Candidates = [Collections.Generic.List[String]]::New()
+
+        # The script is already located in the game's mod directory
+        If ($PSScriptRoot -And [IO.Path]::GetFileName($PSScriptRoot) -eq 'mod') {
+            [String]$ScriptParent = [IO.Path]::GetDirectoryName($PSScriptRoot)
+            If ([IO.Path]::GetFileName($ScriptParent) -eq $GameName) {$Candidates.Add($ScriptParent)}
+        }
+
+        # Native Linux build
+        $Candidates.Add("$DataHome/$GameName")
+
+        # Windows build running through Proton: user data lives in the Wine prefix
+        [IO.DirectoryInfo]$SteamRoot = Find-LinuxSteamRoot
+        If ($SteamRoot) {
+            [Collections.Generic.List[String]]$Libraries = [Collections.Generic.List[String]]::New()
+            $Libraries.Add($SteamRoot.FullName)
+            If ([IO.File]::Exists("$($SteamRoot.FullName)/steamapps/libraryfolders.vdf")) {
+                ForEach ($Line in [IO.File]::ReadLines("$($SteamRoot.FullName)/steamapps/libraryfolders.vdf")) {
+                    If ($Line -Match '^\s*"path"\s+"(?<Path>.+)"\s*$') {$Libraries.Add(($Matches.Path -Replace '\\\\', '/'))}
+                }
+            }
+            ForEach ($Library in $Libraries) {$Candidates.Add("$Library/steamapps/compatdata/$AppId/pfx/drive_c/users/steamuser/Documents/$GameName")}
+        }
+
+        ForEach ($Candidate in $Candidates) {If ([IO.Directory]::Exists($Candidate)) {Return $Candidate}}
+
+        Return $Candidates[0]
+    }
+    #endregion
+
     #region Test-AnsiSupport
     Function Test-AnsiSupport {
 
@@ -216,6 +406,7 @@ Function Sync-Ets2ModRepo {
         Switch -Regex ($Host.Name) {
             '(Visual Studio Code)|(ConsoleHost)' {
                 Write-Log INFO "Supported VSCode host or ConsoleHost '$($Host.Name)' detected. Confirming environment variables."
+                If (!$IsWindows -And $Env:TERM -And $Env:TERM -ne 'dumb') {Write-Log INFO "ANSI support assumed via TERM environment variable '$Env:TERM' on a non-Windows host."; Return $True}
                 If ($Env:WT_Session)          {Write-Log INFO 'ANSI support confirmed via WT_Session environment variable.';            Return $True}
                 If ($Env:TERM -Match 'xterm') {Write-Log INFO "ANSI support confirmed via TERM environment variable matching 'xterm.'"; Return $True}
                 If ($Env:COLORTERM)           {Write-Log INFO 'ANSI support confirmed via COLORTERM environment variable.';             Return $True}
@@ -245,7 +436,6 @@ Function Sync-Ets2ModRepo {
         [String]$Value = $Null
 
         If ($Script:Ansi__Alias.TryGetValue($Name, [Ref]$Value)) {$Name = $Value}
-        #If ($Name.Length -lt 3)                                  {Return}
         If ($Script:Ansi__Map.TryGetValue($Name, [Ref]$Value))   {Return $Value}
     }
     #endregion
@@ -480,7 +670,7 @@ Function Sync-Ets2ModRepo {
 
         Param ([Parameter(Position = 0)][String]$Prompt)
 
-        [Void][ConsoleHelper]::FlushConsoleInputBuffer([ConsoleHelper]::GetStdHandle([ConsoleHelper]::STD_INPUT_HANDLE))
+        Clear-InputBuffer
         Write-Log INFO 'Flushed input buffer.'
 
         [Console]::CursorVisible = $True
@@ -708,16 +898,6 @@ Function Sync-Ets2ModRepo {
     }
     #endregion
 
-    #region Update-Self
-    Function Update-Self {
-        [CmdletBinding()]
-
-        Param ([Parameter(Mandatory)][Alias('Url')][Uri]$Uri)
-
-
-    }
-    #endregion
-
     #region Get-FileEncoding
     Function Get-FileEncoding { # FIXME: Slow asf
         [CmdletBinding()]
@@ -735,6 +915,7 @@ Function Sync-Ets2ModRepo {
             [UInt32]$SampleSize = 50KB
         )
 
+        #region +Test-ValidUtf8
         Function Test-ValidUtf8 {
             [OutputType([Bool])]
 
@@ -753,7 +934,9 @@ Function Sync-Ets2ModRepo {
                 Return $False
             }
         }
+        #endregion
 
+        #region +Get-AsciiRatio
         Function Get-AsciiRatio {
             [OutputType([Double])]
 
@@ -768,7 +951,9 @@ Function Sync-Ets2ModRepo {
 
             Return $Ratio
         }
+        #endregion
 
+        #region +Test-BinaryLike
         Function Test-BinaryLike {
             [OutputType([Bool])]
 
@@ -788,7 +973,9 @@ Function Sync-Ets2ModRepo {
 
             Return ($NullRatio -ge 0.3 -Or $CtrlRatio -ge 0.3)
         }
+        #endregion
 
+        #region +Test-Utf16Pattern
         Function Test-Utf16Pattern {
             [OutputType([String])]
 
@@ -830,7 +1017,9 @@ Function Sync-Ets2ModRepo {
             Write-Log INFO 'No UTF-16 pattern detected in byte array.'
             Return $Null
         }
-
+        #endregion
+        
+        #region +Test-Utf32Pattern
         Function Test-Utf32Pattern {
             [OutputType([String])]
 
@@ -867,7 +1056,9 @@ Function Sync-Ets2ModRepo {
             Write-Log INFO 'No UTF-32 pattern detected in byte array.'
             Return $Null
         }
+        #endregion
 
+        #region +Resolve-Bom
         Function Resolve-Bom {
             [OutputType([String])]
 
@@ -888,6 +1079,7 @@ Function Sync-Ets2ModRepo {
             Write-Log INFO 'No BOM detected in byte array.'
             Return $Null
         }
+        #endregion
 
         If ($PSCmdlet.ParameterSetName -eq 'Path') {
             [String]$PathName = $Path.Name
@@ -1196,7 +1388,7 @@ Function Sync-Ets2ModRepo {
 
             [Console]::SetCursorPosition($X, [Console]::CursorTop)
             Write-Host -NoNewline -ForegroundColor Green ("$State " + "$ConvertedBytes".PadLeft(5) + "/$ConvertedDownload ($TransferRate)").PadRight(48)
-            Write-Host -NoNewline " $([Char]0x2551)"
+            Write-Host -NoNewline $DoubleV_Trail
         }
 
         $Interval.Stop()
@@ -1248,7 +1440,7 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO 'Received mod usage status request.'
 
-        If (!$Global:GameLogPath.Exists -Or $Global:GameProcess -NotIn (Get-Process).Name) {Return $False}
+        If (!$Global:GameLogPath.Exists -Or !(Test-GameRunning)) {Return $False}
 
         [Regex]$MountedPattern   = ' \: \[mod_package_manager\] Mod ".+" has been mounted\. \(package_name\: ' + $Mod + ','
         [Regex]$UnmountedPattern = ' \: \[(zip|hash)fs\] ' + $Mod + '\.(scs|zip)\: Unmounted\.?'
@@ -1286,7 +1478,15 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO "Received free disk space check request of $Size bytes for $Path'."
 
-        [IO.DriveInfo]$Drive = [IO.Path]::GetPathRoot($Path)
+        If ($IsWindows) {[IO.DriveInfo]$Drive = [IO.Path]::GetPathRoot($Path)}
+        Else {
+            # Pick the mount point that contains the path (the filesystem root would misreport other mounts)
+            [String]$FullPath = [IO.Path]::GetFullPath($Path)
+            [IO.DriveInfo]$Drive = [IO.DriveInfo]::GetDrives() |
+                Where-Object {$FullPath -eq $_.Name -Or $FullPath.StartsWith($_.Name.TrimEnd('/') + '/')} |
+                Sort-Object {$_.Name.Length} -Descending |
+                Select-Object -First 1
+        }
 
         Write-Log INFO "Resolved drive for path '$Path': '$($Drive.Name)' - Free disk space: $($Drive.AvailableFreeSpace)/$($Drive.TotalSize) bytes."
 
@@ -1315,6 +1515,18 @@ Function Sync-Ets2ModRepo {
             [Parameter(Position = 4)][String]$Description,
             [Parameter(Position = 5)][String]$IconLocation
         )
+
+        If (!$IsWindows) {
+            # Linux has no .lnk files - create a freedesktop.org .desktop launcher instead
+            [String[]]$Entry = @('[Desktop Entry]', 'Type=Application', 'Name=' + [IO.Path]::GetFileNameWithoutExtension($ShortcutPath), "Exec=`"$TargetPath`" $Arguments")
+            If ($WorkingDirectory) {$Entry += "Path=$WorkingDirectory"}
+            If ($Description)      {$Entry += "Comment=$Description"}
+            If ($IconLocation)     {$Entry += "Icon=$IconLocation"}
+
+            [IO.File]::WriteAllText($ShortcutPath, ($Entry -Join "`n") + "`n")
+            [IO.File]::SetUnixFileMode($ShortcutPath, [IO.UnixFileMode]'UserRead, UserWrite, UserExecute, GroupRead, OtherRead')
+            Return
+        }
 
         [__ComObject]$Shortcut = $Global:wScriptShell.CreateShortcut($ShortcutPath)
         $Shortcut.TargetPath   = $TargetPath
@@ -1351,7 +1563,7 @@ Function Sync-Ets2ModRepo {
         If ($PSBoundParameters.ContainsKey('String')) {[Byte[]]$Bytes = $Encoding.GetBytes($String -Join "`n")}
 
         If ($Algorithm -eq 'CRC32') {
-            Return ([WindowsAPI]::RtlComputeCrc32(0, $Bytes, $Bytes.Count).ToString('X8'))
+            Return ([Crc32Helper]::Compute($Bytes, $Bytes.Count).ToString('X8'))
         }
         Else {
             [Hashtable]$GfhSplat = @{InputStream = [IO.MemoryStream]::New($Bytes); Algorithm = $Algorithm}
@@ -1609,7 +1821,8 @@ Function Sync-Ets2ModRepo {
         }
         If ($Null -ne $Global:SessionLog) {
             Write-Log INFO 'Opening log file and exiting.'
-            Invoke-Item $Global:SessionLog
+            Open-External $Global:SessionLog.FullName
+            If (!$IsWindows) {Write-Host "Log file: $($Global:SessionLog.FullName)"}
         }
         Else {Write-Log INFO 'Exiting.'}
 
@@ -1661,6 +1874,7 @@ Function Sync-Ets2ModRepo {
             [Hashtable]$ClearSplat  = $_Splat
             [Hashtable]$PromptSplat = $_Splat
 
+            Remove-UnknownColors $_Splat
             $ClearSplat['Object']  = $Prompt -Replace '[^\n]', ' '
             $PromptSplat['Object'] = $Prompt
 
@@ -1669,7 +1883,7 @@ Function Sync-Ets2ModRepo {
             Write-Host @PromptSplat
         }
 
-        [Void][ConsoleHelper]::FlushConsoleInputBuffer([ConsoleHelper]::GetStdHandle([ConsoleHelper]::STD_INPUT_HANDLE))
+        Clear-InputBuffer
         Write-Log INFO 'Flushed input buffer.'
 
         If ($PSCmdlet.ParameterSetName -eq 'Timeout') {
@@ -1730,7 +1944,7 @@ Function Sync-Ets2ModRepo {
             [Console]::SetCursorPosition($InitPos.X, $InitPos.Y)
         }
         
-        [Void][ConsoleHelper]::FlushConsoleInputBuffer([ConsoleHelper]::GetStdHandle([ConsoleHelper]::STD_INPUT_HANDLE))
+        Clear-InputBuffer
         Write-Log INFO 'Flushed input buffer.'
 
         Return $KeyPress
@@ -1811,6 +2025,16 @@ Function Sync-Ets2ModRepo {
         [String]$TargetName = $Target.Name
         Write-Log INFO "Fetched target process information: Name '$TargetName', PID: $TargetPid, WHnd: $TargetWhnd."
 
+        If (!$IsWindows) {
+            # Window handles are not exposed by .NET on Linux - activate the terminal window through an X11 tool if one is available
+            [String]$WindowId = $Global:TerminalWindowId
+            If     (!$WindowId)                                       {Write-Log INFO 'No terminal window ID is known. Skipping window activation.'}
+            ElseIf (Get-Command xdotool -CommandType Application -ErrorAction SilentlyContinue) {& xdotool windowactivate $WindowId 2>$Null; Write-Log INFO "Requested activation of window '$WindowId' using xdotool."}
+            ElseIf (Get-Command wmctrl -CommandType Application -ErrorAction SilentlyContinue)  {& wmctrl -i -a $WindowId 2>$Null; Write-Log INFO "Requested activation of window '$WindowId' using wmctrl."}
+            Else                                                      {Write-Log INFO 'Neither xdotool nor wmctrl is available. Skipping window activation.'}
+            Return
+        }
+
         [Void]$Global:wScriptShell.AppActivate($TargetPid)
         [Void][WindowsAPI]::SetForegroundWindow($TargetWhnd)
 
@@ -1835,8 +2059,8 @@ Function Sync-Ets2ModRepo {
         $Type = ('Local', 'Workshop')[$Type -eq 'mod_workshop_package']
 
         [String]$Converted = Switch ($Type) {
-            'Local'    {"$Global:GameModDirectory\$Locator.scs"; Break}
-            'Workshop' {"$Global:WorkshopDirectory\" + [String][UInt32]"0x$Hex"; Break}
+            'Local'    {"$Global:GameModDirectory/$Locator.scs"; Break}
+            'Workshop' {"$Global:WorkshopDirectory/" + [String][UInt32]"0x$Hex"; Break}
             Default    {Throw "Invalid mod source type '$_'."}
         }
         Write-Log INFO "Converted '$Locator' >> '$Converted'"
@@ -2198,7 +2422,7 @@ Function Sync-Ets2ModRepo {
             [IO.DirectoryInfo]$SteamDir = Get-SteamRootDirectory
         }
 
-        [IO.FileInfo]$LoginUsersVdf = "$SteamDir\config\loginusers.vdf"
+        [IO.FileInfo]$LoginUsersVdf = "$SteamDir/config/loginusers.vdf"
         [PSCustomObject]$VdfData    = Import-Vdf -Path $LoginUsersVdf
 
         [PSCustomObject[]]$UserTimestamps = @()
@@ -2249,7 +2473,7 @@ Function Sync-Ets2ModRepo {
         Write-Log INFO "Received Steam launch options get request for AppID $AppId."
         
         [UInt32]$SteamId32           = Convert-SteamId $UserSteamId SteamID32
-        [IO.FileInfo]$LocalConfigVdf = "$SteamDir\userdata\$SteamId32\config\localconfig.vdf"
+        [IO.FileInfo]$LocalConfigVdf = "$SteamDir/userdata/$SteamId32/config/localconfig.vdf"
         [PSCustomObject]$VdfData     = Import-Vdf -Path $LocalConfigVdf
 
         [PSCustomObject]$AppConfigs = $VdfData.UserLocalConfigStore.Software.valve.steam.apps
@@ -2285,6 +2509,18 @@ Function Sync-Ets2ModRepo {
         [OutputType([IO.DirectoryInfo])]
 
         Param ()
+
+        If (!$IsWindows) {
+            [IO.DirectoryInfo]$LinuxSteamRoot = Find-LinuxSteamRoot
+
+            If (!$LinuxSteamRoot) {
+                Write-Log ERROR 'Unable to locate the Steam Root Directory in any known Linux Steam install location.'
+                Throw [IO.DirectoryNotFoundException]::New('Unable to locate the Steam Root Directory (looked in ~/.steam/steam, ~/.local/share/Steam, Flatpak and Snap locations).')
+            }
+            Write-Log INFO "Located Steam Root Directory '$LinuxSteamRoot'."
+
+            Return $LinuxSteamRoot
+        }
 
         [String]$RegKey              = 'HKLM:\SOFTWARE' + ('\', '\WOW6432Node\')[[Environment]::Is64BitOperatingSystem] + 'Valve\Steam'
         [IO.DirectoryInfo]$SteamRoot = Get-ItemPropertyValue $RegKey InstallPath
@@ -2328,7 +2564,7 @@ Function Sync-Ets2ModRepo {
         }
 
         [UInt32]$SteamId32                 = Convert-SteamId $UserSteamId SteamID32
-        [IO.DirectoryInfo]$RemoteDirectory = "$SteamDir\userdata\$SteamId32\$AppId\remote"
+        [IO.DirectoryInfo]$RemoteDirectory = "$SteamDir/userdata/$SteamId32/$AppId/remote"
 
         If (!$RemoteDirectory.Parent.Exists) {
             Write-Log INFO "Unable to locate $Global:GameNameShort Steam Remote directory in '$($RemoteDirectory.Parent.Parent)'."
@@ -2365,7 +2601,7 @@ Function Sync-Ets2ModRepo {
             Default    {Throw [Management.Automation.ParameterBindingException]::New("Invalid parameter set name '$_'.")}
         }
         
-        [IO.FileInfo]$LibraryVdf = "$Global:SteamRoot\SteamApps\libraryfolders.vdf"
+        [IO.FileInfo]$LibraryVdf = "$Global:SteamRoot/steamapps/libraryfolders.vdf"
 
         If (!$LibraryVdf.Exists) {
             Write-Log ERROR "Steam Library VDF '$LibraryVdf' does not exist."
@@ -2379,7 +2615,7 @@ Function Sync-Ets2ModRepo {
             If (!$SteamLibraryData.libraryfolders."$Entry".apps) {Continue}
             If ($SteamLibraryData.libraryfolders."$Entry".apps.PSObject.Properties.Name.Contains($AppId)) {
                 [String]$Path                = $SteamLibraryData.libraryfolders."$Entry".path
-                [IO.DirectoryInfo]$SteamApps = "$Path\SteamApps"
+                [IO.DirectoryInfo]$SteamApps = "$Path/steamapps"
                 Break
             }
         }
@@ -2391,7 +2627,7 @@ Function Sync-Ets2ModRepo {
         }
         Else {Write-Log INFO "Located $Game SteamApps Directory at: '$SteamApps'."}
 
-        [IO.FileInfo]$AppWorkshopAcf = "$SteamApps\workshop\appworkshop_$AppId.acf"
+        [IO.FileInfo]$AppWorkshopAcf = "$SteamApps/workshop/appworkshop_$AppId.acf"
 
         #TODO: Add a check for the workshop directory and create it if it doesn't exist. This is needed for new installs of the game that have no workshop items installed yet.
 
@@ -2403,11 +2639,12 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO "Importing $Game Workshop data from ACF '$AppWorkshopAcf'."
         [PSCustomObject]$WorkshopData  = Import-Vdf -Path $AppWorkshopAcf
-        [IO.DirectoryInfo]$WorkshopDir = "$SteamApps\workshop\content\$AppId"
+        [IO.DirectoryInfo]$WorkshopDir = "$SteamApps/workshop/content/$AppId"
 
         If (!$WorkshopDir.Exists) {
             Write-Log ERROR "Unable to locate $Game Workshop Directory '$WorkshopDir'."
 
+            Write-Log INFO "Workshop items installed for $($Game): $($WorkshopData.AppWorkshop.WorkshopItemsInstalled -Join ',')"
             If ([String]::IsNullOrWhiteSpace($WorkshopData.AppWorkshop.WorkshopItemsInstalled)) {
                 Write-Log INFO "No Workshop items installed for $Game - Missing Workshop directory is expected."
             
@@ -2426,7 +2663,7 @@ Function Sync-Ets2ModRepo {
         If ($Workshop.IsPresent) {Return $WorkshopDir}
 
         # Otherwise the user must have provided -Root, so we locate and return the game's root/install directory
-        [IO.FileInfo]$AppManifestAcf = "$SteamApps\appmanifest_$AppId.acf"
+        [IO.FileInfo]$AppManifestAcf = "$SteamApps/appmanifest_$AppId.acf"
 
         If (!$AppManifestAcf.Exists) {
             Write-Log ERROR "Unable to locate $Game App Manifest ACF '$AppManifestAcf'."
@@ -2435,7 +2672,7 @@ Function Sync-Ets2ModRepo {
         Else {Write-Log INFO "Performing Game Root Directory Lookup in $Game App Manifest ACF ('$AppManifestAcf')."}
 
         [String[]]$AppCacheData = Get-FileContent $AppManifestAcf
-        ForEach ($Line in $AppCacheData) {If ($Line -Match $InstallDirPattern) {[String]$InstallDir = "$SteamApps\common\$($Matches[0])"; Break}}
+        ForEach ($Line in $AppCacheData) {If ($Line -Match $InstallDirPattern) {[String]$InstallDir = "$SteamApps/common/$($Matches[0])"; Break}}
         
         [IO.DirectoryInfo]$RootDir = $InstallDir
 
@@ -2561,26 +2798,26 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO "Received Load order configuration request for '$($ProfileUnit.Name)'."
 
-        Write-Host ("$([Char]0x2551) Configuring load order...".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+        Write-Host ("$($UiBox.DoubleV) Configuring load order...".PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
 
-        If ($Global:GameProcess -In (Get-Process).Name) {
+        If (Test-GameRunning) {
             Write-Log WARN 'Game is running. Aborted load order configuration.'
-            Write-Host -NoNewline "$([Char]0x2551) "
+            Write-Host -NoNewline "$($UiBox.DoubleV) "
             Write-Host -NoNewline -ForegroundColor Yellow "$Global:GameName must be closed in order to apply load order.".PadRight($Global:UIRowLine.Length - 3)
-            Write-Host "$([Char]0x2551)"
+            Write-Host $UiBox.DoubleV
             Return
         }
         Else {Write-Log INFO 'Profile Unit is clear. Proceeding with load order configuration.'}
 
-        Write-Host -NoNewline "$([Char]0x2551)    "
+        Write-Host -NoNewline "$($UiBox.DoubleV)    "
         Write-Host -NoNewline -ForegroundColor Green "$Global:LoadOrder - $Global:ActiveModsCount active mods".PadRight($Global:UIRowLine.Length - 6)
-        Write-Host "$([Char]0x2551)"
+        Write-Host $UiBox.DoubleV
 
         Write-Log INFO 'Preparing Profile reconfiguration.'
         [String]$ProfileFormat = Get-ProfileUnitFormat $ProfileUnit
 
         If ($ProfileFormat -ne 'Text') {
-            Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+            Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
             [Console]::SetCursorPosition(5, [Console]::CursorTop)
             Write-Host -NoNewline ('Decoding profile...'.PadRight(35))
             ConvertTo-PlainTextProfileUnit
@@ -2595,7 +2832,7 @@ Function Sync-Ets2ModRepo {
             Write-Log INFO "Profile Unit mod list does not match active load order ($ProfileModsCount > $Global:ActiveModsCount). Proceeding."
 
             If ($Global:ProfileBackups) {
-                Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+                Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
                 [Console]::SetCursorPosition(5, [Console]::CursorTop)
                 Write-Host -NoNewline ('Creating profile backup...'.PadRight(35))
                 
@@ -2605,7 +2842,7 @@ Function Sync-Ets2ModRepo {
             }
             Else {Write-Log INFO 'Profile backups are disabled - Skipping profile backup.'}
 
-            Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+            Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
             [Console]::SetCursorPosition(5, [Console]::CursorTop)
             Write-Host -NoNewline ('Applying load order...'.PadRight(35))
             Write-Log INFO "Applying active load order ($Global:LoadOrder) to profile '$($ProfileUnit.Name)'."
@@ -2619,7 +2856,7 @@ Function Sync-Ets2ModRepo {
         }
         Else {
             Write-Log INFO 'Load order already applied.'
-            Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+            Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
             [Console]::SetCursorPosition(5, [Console]::CursorTop)
             Write-Host -ForegroundColor Green 'Already applied'
         }
@@ -2633,7 +2870,7 @@ Function Sync-Ets2ModRepo {
             If (!(Test-WorkshopModInstalled $Current.SourcePath)) {
 
                 Write-Log WARN "Missing workshop subscription: $($Current.Name)"
-                Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+                Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
                 [Console]::SetCursorPosition(5, [Console]::CursorTop)
                 Write-Host -ForegroundColor Yellow ('MISSING WORKSHOP SUBSCRIPTION: ' + $Current.Name)
 
@@ -2642,14 +2879,14 @@ Function Sync-Ets2ModRepo {
             Else {Write-Log INFO "Workshop mod '$($Current.Name)' OK."}
         }
         If ($MissingWorkshopMods) {
-            Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+            Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
             [Console]::SetCursorPosition(2, [Console]::CursorTop)
             Do {[Byte]$UserInput = Read-KeyPress 'Open Workshop item page in Steam? [Y/N]' -Clear} Until ($UserInput -In [Byte[]][Char[]]'YN')
             
             Switch ($UserInput) {
                 ([Byte][Char]'Y') {
                     ForEach ($Mod in $MissingWorkshopMods) {
-                        Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
+                        Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
                         [Console]::SetCursorPosition(2, [Console]::CursorTop)
                         Start-SteamWorkshopPage $Mod
                         [Void](Read-KeyPress 'Press any key to continue...' -Clear)
@@ -2671,7 +2908,7 @@ Function Sync-Ets2ModRepo {
         Write-Log INFO 'Received profile backup request.'
 
         [String]$Name            = 'profile_' + [DateTime]::Now.ToString('yy-MM-dd_HHmmss')
-        [IO.FileInfo]$BackupFile = $Global:ProfileUnit.CopyTo("$Global:ProfilePath\$Name.bak")
+        [IO.FileInfo]$BackupFile = $Global:ProfileUnit.CopyTo("$Global:ProfilePath/$Name.bak")
 
         Write-Log INFO "Profile backup created: $($BackupFile.Name)"
 
@@ -2710,12 +2947,12 @@ Function Sync-Ets2ModRepo {
                 If ($SavedData -ne $ProfileMods) {Throw 'Failed to export load order'}
 
                 Write-Log INFO "Load order for active profile '$Global:ActiveProfileName' successfully exported to '$SaveTarget'"
-                [Void][Windows.MessageBox]::Show("Success!`n`nExported load order from active profile `"$Global:ActiveProfileName`"`nto:`n$SaveTarget", 'Export successful', 0, 64)
+                Show-MessageBox "Success!`n`nExported load order from active profile `"$Global:ActiveProfileName`"`nto:`n$SaveTarget" 'Export successful' -Icon Information
             }
             Catch {
                 Write-Log ERROR "An error occurred while exporting the load order of profile '$Global:ActiveProfileName': $($_.Exception.Message)"
                 Format-AndExportErrorData $_
-                [Void][Windows.MessageBox]::Show("An error occurred while exporting the load order from profile`n`"$Global:ActiveProfileName`"`n$($_.Exception.Message)", 'Export failed', 0, 16)
+                Show-MessageBox "An error occurred while exporting the load order from profile`n`"$Global:ActiveProfileName`"`n$($_.Exception.Message)" 'Export failed' -Icon Error
             }
         }
     }
@@ -2730,16 +2967,16 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO 'Received self-move request.'
 
-        #TODO: Fix this
-        # ^ ?????? fix what?
+        #TODO: This is broken. Fix it, OR - make the script work from any directory?
+
         [IO.DirectoryInfo]$SelfPath = $MyInvocation.MyCommand.Path
         [String]$SelfName           = [IO.Path]::GetFileName($SelfPath)
-        [IO.FileInfo]$ModPath       = "$Global:GameModDirectory\$SelfName"
+        [IO.FileInfo]$ModPath       = "$Global:GameModDirectory/$SelfName"
 
         Try {
             If (!$ModPath.Exists) {
                 $SelfPath.MoveTo($ModPath)
-                Write-Log INFO "Successfully moved self ('$SelfPath\$SelfName') to mod directory '$ModPath'"
+                Write-Log INFO "Successfully moved self ('$SelfPath/$SelfName') to mod directory '$ModPath'"
             }
         
             [Console]::SetCursorPosition(1, 10)
@@ -2749,7 +2986,11 @@ Function Sync-Ets2ModRepo {
             Write-Host -ForegroundColor Black -BackgroundColor Yellow (' ' * [Math]::Max(0, [Console]::BufferWidth - 1))
 
             Write-Log INFO 'Executing script from new directory.'
-            Start-Process (Get-Process -Id $Pid).MainModule.ModuleName -ArgumentList "-ExecutionPolicy Bypass -File `"$ModPath`""
+            If ($IsWindows) {Start-Process (Get-Process -Id $Pid).MainModule.ModuleName -ArgumentList "-ExecutionPolicy Bypass -File `"$ModPath`""}
+            Else {
+                # No new console window can be assumed on Linux - run the relocated script in the current terminal and wait for it
+                & ([Environment]::ProcessPath) -NoProfile -File $ModPath.FullName
+            }
 
             Write-Log INFO 'Exiting session.'
             Return $True
@@ -2794,8 +3035,8 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO 'Received profile selection request.'
 
-        [IO.DirectoryInfo]$LocalProfilesRoot = "$Global:GameRootDirectory\profiles"
-        [IO.DirectoryInfo]$CloudProfilesRoot = "$Global:GameCloudRootDirectory\profiles"
+        [IO.DirectoryInfo]$LocalProfilesRoot = "$Global:GameRootDirectory/profiles"
+        [IO.DirectoryInfo]$CloudProfilesRoot = "$Global:GameCloudRootDirectory/profiles"
         [String[]]$AllProfiles               = @()
 
         If ($LocalProfilesRoot.Exists) {
@@ -2879,12 +3120,12 @@ Function Sync-Ets2ModRepo {
                         Return
                     }
                     38 { # [UP]
-                        If ($Selected -gt 0) {$Selected--} Else {[Console]::Beep(1000, 150)}
+                        If ($Selected -gt 0) {$Selected--} Else {Invoke-Beep}
                         $UpdateSelection = $True
                         Break
                     }
                     40 { # [DOWN]
-                        If ($Selected -lt $AllProfiles.Count - 1) {$Selected++} Else {[Console]::Beep(1000, 150)}
+                        If ($Selected -lt $AllProfiles.Count - 1) {$Selected++} Else {Invoke-Beep}
                         $UpdateSelection = $True
                         Break
                     }
@@ -2909,7 +3150,7 @@ Function Sync-Ets2ModRepo {
 
         If ($StoredProfile) {
             [String]$Trimmed           = $StoredProfile -Replace '^CLOUD:', ''
-            [String]$StoredProfileRoot = If ($StoredProfile.StartsWith('CLOUD:')) {"$Global:GameCloudRootDirectory\profiles\$Trimmed"} Else {"$Global:GameRootDirectory\profiles\$Trimmed"}
+            [String]$StoredProfileRoot = If ($StoredProfile.StartsWith('CLOUD:')) {"$Global:GameCloudRootDirectory/profiles/$Trimmed"} Else {"$Global:GameRootDirectory/profiles/$Trimmed"}
             Write-Log INFO "Mapped active profile '$StoredProfile' to path '$StoredProfileRoot'."
         }
 
@@ -2949,7 +3190,7 @@ Function Sync-Ets2ModRepo {
 
         Param ([Parameter(Mandatory)][String]$FileId)
 
-        Start-Process "steam://url/CommunityFilePage/$FileId"
+        Open-External "steam://url/CommunityFilePage/$FileId"
 
         Write-Log INFO "Opened Steam Workshop page for '$FileId'."
     }
@@ -2982,8 +3223,8 @@ Function Sync-Ets2ModRepo {
         
         [Byte]$UiLineWidth      = 100
         [String]$SetAndContinue = '; Update-ProtectedVars; $Save = $False; Continue'
-        [String]$OrderRunText   = 'Update'#active mods'
-        [String]$AllRunText     = 'Update'#all mods'
+        [String]$OrderRunText   = 'Update' # Active mods'
+        [String]$AllRunText     = 'Update' # All mods'
         If ($Global:ValidateMods) {
             $OrderRunText += ' & validate'
             $AllRunText   += ' & validate'
@@ -3250,7 +3491,73 @@ Function Sync-Ets2ModRepo {
                 }
                 Default {Write-Log INFO "Invalid menu choice: '$_'"; Break} # Invalid choice
             }
-            [Console]::Beep(1000, 150)
+            Invoke-Beep
+        }
+    }
+    #endregion
+
+    #region Save-RepositoryUrl
+    Function Save-RepositoryUrl {
+        [CmdletBinding()]
+        [OutputType([Object[]])]
+
+        Param (
+            [Parameter(Mandatory, Position = 0)][String]$NewUrl,
+            [Parameter(Mandatory, Position = 1)][PSCustomObject]$RepositoryInfo
+        )
+
+        Write-EmbeddedValue $Global:DataIndices.RepositoryUrl.Index $NewUrl
+        Write-Log INFO "Repository URL set to '$NewUrl'"
+
+        Try {
+            Switch ($RepositoryInfo | ConvertTo-Json -Compress) {
+                {[String]::IsNullOrWhiteSpace($_)} {Throw 'No repository data.'}
+                Default                            {[String]$OfflineData = $_; Break}
+            }
+            Write-EmbeddedValue $Global:DataIndices.OfflineData.Index $OfflineData
+            Write-Log INFO "Updated offline repository information: $OfflineData"
+            [String]$CacheUpdate = 'OK'
+        }
+        Catch {[String]$CacheUpdate = $_.Exception.Message}
+
+        Return $NewUrl, $RepositoryInfo, $CacheUpdate
+    }
+    #endregion
+
+    #region Read-RepositoryUrlTerminal
+    Function Read-RepositoryUrlTerminal {
+        # Terminal replacement for the Windows Forms repository URL dialog
+        [CmdletBinding()]
+        [OutputType([Object[]])]
+
+        Param ()
+
+        [String]$Message = ''
+
+        While ($True) {
+            Clear-Host
+            Write-Host ($Global:ScriptDetails.ShortTitle + ' - Set Repository URL')
+            Write-Host ($Global:UiLine * [Console]::BufferWidth)
+            Write-Host 'Enter the mod repository URL. Leave empty to cancel.'
+            Write-Host
+
+            If ($Message) {Write-Host -ForegroundColor Red $Message; Write-Host}
+
+            Write-Log INFO 'Displaying Repository URL terminal prompt.'
+            [String]$Url = (Read-HostX 'Repository URL').Trim()
+
+            If ([String]::IsNullOrWhiteSpace($Url)) {Clear-Host; Return}
+
+            Write-Log INFO "Repository URL input received: '$Url'. Validating."
+            Try {
+                [PSCustomObject]$Info = Get-RepositoryInfo -RepoUrl $Url -EA 1
+                Clear-Host
+                Return $Url, $Info
+            }
+            Catch {
+                Write-Log ERROR "Invalid repository URL: $($_.Exception.Message)."
+                [String]$Message = 'No valid repository found for the provided URL. Please try again.'
+            }
         }
     }
     #endregion
@@ -3263,6 +3570,17 @@ Function Sync-Ets2ModRepo {
         Param ([Switch]$AllowCancel)
 
         Write-Log INFO 'Received Repository URL set request.'
+
+        If (!$IsWindows) {
+            [Object[]]$TerminalResult = @(Read-RepositoryUrlTerminal)
+
+            If ($TerminalResult.Count -lt 2) {
+                Write-Log INFO 'Repository URL input cancelled by user.'
+                If ($AllowCancel.IsPresent) {Return $Global:RepositoryUrl, $Global:RepositoryInfo, 'Cancelled by user.'}
+                Wait-WriteAndExit 'Cannot continue without a valid repository URL.'
+            }
+            Return (Save-RepositoryUrl $TerminalResult[0] $TerminalResult[1])
+        }
 
         [IntPtr]$ParentHwnd = (Get-Process -Id $Pid).MainWindowHandle
         If ($ParentHwnd -eq [IntPtr]::Zero) {$ParentHwnd = [WindowsAPI]::GetForegroundWindow()}
@@ -3304,7 +3622,6 @@ Function Sync-Ets2ModRepo {
 
         [Windows.Forms.Button]$OkButton = @{
             Text         = 'OK'
-            #Size         = [Drawing.Size]::New(75, 25)
             Location     = [Drawing.Point]::New(100, 80)
             DialogResult = [Windows.Forms.DialogResult]::OK
         }
@@ -3312,7 +3629,6 @@ Function Sync-Ets2ModRepo {
 
         [Windows.Forms.Button]$CancelButton = @{
             Text         = 'Cancel'
-            #Size         = [Drawing.Size]::New(75, 25)
             Location     = [Drawing.Point]::New(280, 80)
             DialogResult = [Windows.Forms.DialogResult]::Cancel
         }
@@ -3375,27 +3691,12 @@ Function Sync-Ets2ModRepo {
             Else {Continue} # Invalid dialog result
         }
 
-        Write-EmbeddedValue $Global:DataIndices.RepositoryUrl.Index $NewUrl
-        Write-Log INFO "Repository URL set to '$NewUrl'"
-
-        Try {
-            Switch ($RepositoryInfo | ConvertTo-Json -Compress) {
-                {[String]::IsNullOrWhiteSpace($_)} {Throw 'No repository data.'}
-                Default                            {[String]$OfflineData = $_; Break}
-            }
-            Write-EmbeddedValue $Global:DataIndices.OfflineData.Index $OfflineData
-            Write-Log INFO "Updated offline repository information: $OfflineData"
-            [String]$CacheUpdate = 'OK'
-        }
-        Catch {[String]$CacheUpdate = $_.Exception.Message}
-
-        Return $NewUrl, $RepositoryInfo, $CacheUpdate
+        Return (Save-RepositoryUrl $NewUrl $RepositoryInfo)
     }
     #endregion
 
     #region Write-HostFancy
     Function Write-HostFancy {
-        #TODO: "This function will be deprecated in a future version"(TM)
         [CmdletBinding()]
         [OutputType([Void])]
 
@@ -3413,6 +3714,7 @@ Function Sync-Ets2ModRepo {
             BackgroundColor = $BackgroundColor
             NoNewline       = $NoNewline.IsPresent
         }
+        Remove-UnknownColors $Splat
         ForEach ($Line in $Text) {
             Write-Host @Splat ($Line + ' ' * [Math]::Max(0, [Console]::BufferWidth - $Line.Length - [Console]::CursorLeft))
             Start-Sleep -Milliseconds ($Speed, 0)[[String]::IsNullOrWhiteSpace($Line)]
@@ -3437,6 +3739,7 @@ Function Sync-Ets2ModRepo {
             ForegroundColor = [Console]::ForegroundColor
             BackgroundColor = [Console]::BackgroundColor
         }
+        Remove-UnknownColors $Splat
         [Console]::SetCursorPosition(0, $From)
         For ([UInt16]$Y = 0; $Y -lt $Lines - 1; $Y++) {
             Write-Host @Splat
@@ -3622,12 +3925,7 @@ Function Sync-Ets2ModRepo {
         [String]$Info,   [String]$RawValue = $ScriptData[$Index].Substring(0, $ScriptData[$Index].IndexOf(';')).Substring(1) -Split '=', 2
         [String]$Format, [String]$Name     = $Info -Split '_', 2
 
-        <#Switch ($Format) {
-            'NUM'   {[Int64]$Value  = $RawValue; Break}
-            'DEC'   {[Double]$Value = $RawValue; Break}
-            Default {[String]$Value = $RawValue; Break}
-        }#>
-        $Value = $RawValue #-As $BaseType
+        $Value = $RawValue
 
         Write-Log INFO "Read embedded value on index $Index of type '$($BaseType.Name)' to key '$Name' as '$Value' of type '$($Type.Name)'."
         Return ($Value -As $Type)
@@ -3652,10 +3950,7 @@ Function Sync-Ets2ModRepo {
         }
         Else {[Collections.Generic.List[String]]$ScriptData = $Global:StoredData}
         
-        If ($IncludeVersionIndex.IsPresent) {
-            $DataIndices['ScriptVersion'] = [Hashtable]@{Index = 0; BaseType = [String]; Type = [String]}
-            #$DataIndices['ScriptVersion'] = [Hashtable]@{Index = 0; BaseType = [String]; Type = [Version]}
-        }
+        If ($IncludeVersionIndex.IsPresent) {$DataIndices['ScriptVersion'] = [Hashtable]@{Index = 0; BaseType = [String]; Type = [String]}}
         [Hashtable]$ReadData          = @{}
         [String[]]$Pairs              = @()
 
@@ -3668,11 +3963,6 @@ Function Sync-Ets2ModRepo {
 
             [String]$Format, [String]$Name = $Info -Split '_', 2
 
-            <#Switch ($Format) {
-                'NUM'   {[Int64]$Value  = $RawValue; Break}
-                'DEC'   {[Double]$Value = $RawValue; Break}
-                Default {[String]$Value = $RawValue; Break}
-            }#>
             $Value = $RawValue -As $DataIndices.$Key.BaseType
 
             $Pairs         += "$($Key.PadRight(16))> '$($Value -As $DataIndices.$Key.Type)'"
@@ -3796,7 +4086,7 @@ Function Sync-Ets2ModRepo {
                 52 {Write-Log INFO 'New draw frequency selected: Fast    (250 ms).'; 250;  Break} # [4]
                 53 {Write-Log INFO 'New draw frequency selected: Faster  (100 ms).'; 100;  Break} # [5]
                 54 {Write-Log INFO 'New draw frequency selected: Fastest   (0 ms).'; 0;    Break} # [6]
-                Default {[Console]::Beep(1000, 150); Continue} # Invalid
+                Default {Invoke-Beep; Continue} # Invalid
             }
             If ($Null -ne $NewDrawFrequency) {Break}
         }
@@ -3860,7 +4150,12 @@ Function Sync-Ets2ModRepo {
         [String[]]$EngCultures = ([CultureInfo]::GetCultures([Globalization.CultureTypes]::AllCultures) | Where-Object {$_.Name -Like 'en-*'}).Name | Select-Object -Unique
         Write-Log INFO "Collected $($EngCultures.Count) EN culture candidates."
 
-        [CultureInfo]$OptimalCulture = [CultureInfo]::GetCultureInfo(('en-US', $CurrentCulture.Name)[$CurrentCulture.Name -In $EngCultures])
+        # Minimal Linux installs may run .NET in invariant-globalization mode, where 'en-*' cultures do not exist
+        Try   {[CultureInfo]$OptimalCulture = [CultureInfo]::GetCultureInfo(('en-US', $CurrentCulture.Name)[$CurrentCulture.Name -In $EngCultures])}
+        Catch {
+            Write-Log WARN "English culture unavailable ($($_.Exception.Message)). Using the invariant culture."
+            [CultureInfo]$OptimalCulture = [CultureInfo]::InvariantCulture
+        }
         Write-Log INFO "Optimal EN culture: LCID $($OptimalCulture.LCID) - $($OptimalCulture.Name) ($($OptimalCulture.DisplayName))"
 
         If ($Set.IsPresent -And $CurrentCulture -ne $OptimalCulture) {
@@ -3918,17 +4213,17 @@ Function Sync-Ets2ModRepo {
 
         If (!$Targets) {
             Write-Log INFO 'No mods to delete.'
-            Write-Host ("$([Char]0x2551) No mods to delete.".PadRight($Global:UIRowLine - 1) + "$([Char]0x2551)")
+            Write-Host ("$($UiBox.DoubleV) No mods to delete.".PadRight($Global:UIRowLine - 1) + $UiBox.DoubleV)
             Return
         }
         Else {Write-Log INFO "Detected $($Targets.Count) inactive $(Switch-GrammaticalNumber 'mod' $Targets.Count) for deletion."}
 
         [Byte]$TargetPadding = ($Targets.Name | Sort-Object Length)[-1].Length + 8
 
-        Write-Host ("$([Char]0x2551) Deleting $($Targets.Count) inactive $(Switch-GrammaticalNumber 'mod' $Targets.Count):".PadRight($Global:UIRowLine - 1) + "$([Char]0x2551)")
+        Write-Host ("$($UiBox.DoubleV) Deleting $($Targets.Count) inactive $(Switch-GrammaticalNumber 'mod' $Targets.Count):".PadRight($Global:UIRowLine - 1) + $UiBox.DoubleV)
 
         ForEach ($Target in $Targets) {
-            Write-Host -NoNewline (("$([Char]0x2551)   " + "'$($Target.Name)'...".PadRight($TargetPadding)).PadRight($Global:UIRowLine - 1) + "$([Char]0x2551)")
+            Write-Host -NoNewline (("$($UiBox.DoubleV)   " + "'$($Target.Name)'...".PadRight($TargetPadding)).PadRight($Global:UIRowLine - 1) + $UiBox.DoubleV)
             
             Try {
                 $Target.Delete()
@@ -3941,7 +4236,7 @@ Function Sync-Ets2ModRepo {
             Catch {
                 Write-Log WARN "Failed to delete mod '$Target': $($_.Exception.Message)"
                 Write-Host -NoNewline -ForegroundColor Red "Failed to delete. See $($Global:SessionLog.Name).".PadRight($Global:UIRowLine - $TargetPadding - 3)
-                Write-Host "$([Char]0x2551)"
+                Write-Host $UiBox.DoubleV
             }
         }
         [String]$DeletionResult = Switch ($OldSize - (Get-ItemPropertyValue *.scs Length | Measure-Object -Sum).Sum) {
@@ -3952,9 +4247,9 @@ Function Sync-Ets2ModRepo {
         }
         $DeletionResult = "Deleted $DeletedTargets inactive $(Switch-GrammaticalNumber 'mod' $DeletedTargets) ($DeletionResult)"
         Write-Log INFO $DeletionResult
-        Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine - 1) + "$([Char]0x2551)`n" + "$([Char]0x2551) ")
+        Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine - 1) + "$($UiBox.DoubleV)`n" + "$($UiBox.DoubleV) ")
         Write-Host -NoNewline -ForegroundColor Green $DeletionResult.PadRight($Global:UIRowLine - 2)
-        Write-Host "$([Char]0x2551)"
+        Write-Host $UiBox.DoubleV
     }
     #endregion
 
@@ -4015,12 +4310,12 @@ Function Sync-Ets2ModRepo {
                         Return $PreviousLoadOrder
                     }
                     38 { # [UP]
-                        If ($Selected -gt 0) {$Selected--} Else {[Console]::Beep(1000, 150)}
+                        If ($Selected -gt 0) {$Selected--} Else {Invoke-Beep}
                         $UpdateSelection = $True
                         Break
                     }
                     40 { # [DOWN]
-                        If ($Selected -lt $Global:AllLoadOrders.Count - 1) {$Selected++} Else {[Console]::Beep(1000, 150)}
+                        If ($Selected -lt $Global:AllLoadOrders.Count - 1) {$Selected++} Else {Invoke-Beep}
                         $UpdateSelection = $True
                         Break
                     }
@@ -4202,6 +4497,53 @@ Function Sync-Ets2ModRepo {
 
         Write-Log INFO 'Received file dialog request.'
 
+        If (!$IsWindows) {
+            # Terminal replacement for the Windows Forms file dialogs
+            [Bool]$IsSave      = $Save.IsPresent
+            [String]$ErrorText = ''
+
+            Clear-Host
+            Write-Host $Title
+            Write-Host ($Global:UiLine * [Console]::BufferWidth)
+            Write-Host "Directory: $Directory"
+            Write-Host "File type: $(($Filter -Split '\|')[0])"
+            Write-Host "Enter a file path. Relative paths are resolved from the directory above; '~' is your home directory."
+            If ($IsSave) {Write-Host "Leave empty to use '$File', or type 'cancel' to abort."}
+            Else         {Write-Host 'Leave empty to cancel.'}
+            Write-Host
+
+            While ($True) {
+                If ($ErrorText) {Write-Host -ForegroundColor Red $ErrorText}
+
+                [String]$Entry = (Read-HostX 'Path').Trim().Trim('"').Trim("'")
+
+                If ($IsSave -And $Entry -eq 'cancel') {Break}
+                If ($Entry -eq '')                    {$Entry = $File}
+                If ($Entry -eq '')                    {If ($IsSave) {$ErrorText = 'A file name is required.'; Continue} Else {Break}}
+                If ($Entry -Match '^~(/|$)')          {$Entry = $HOME + $Entry.Substring(1)}
+
+                [String]$Resolved = [IO.Path]::GetFullPath($Entry, $Directory)
+
+                If (!$IsSave) {
+                    If (![IO.File]::Exists($Resolved)) {$ErrorText = "File not found: $Resolved"; Continue}
+                }
+                Else {
+                    If (!$NoPathCheck.IsPresent -And ![IO.Directory]::Exists([IO.Path]::GetDirectoryName($Resolved))) {$ErrorText = "Directory not found: $([IO.Path]::GetDirectoryName($Resolved))"; Continue}
+
+                    If (!$NoOverwritePrompt.IsPresent -And [IO.File]::Exists($Resolved)) {
+                        Do {[Byte]$Answer = Read-KeyPress "'$Resolved' already exists. Overwrite? [Y/N]" -Clear} Until ($Answer -In [Byte[]][Char[]]'YN')
+                        If ($Answer -ne [Byte][Char]'Y') {$ErrorText = ''; Continue}
+                    }
+                }
+                Write-Log INFO "$($PSCmdlet.ParameterSetName) file prompt result: '$Resolved'"
+                Clear-Host
+                Return [IO.FileInfo]$Resolved
+            }
+            Write-Log INFO "$($PSCmdlet.ParameterSetName) file prompt cancelled."
+            Clear-Host
+            Return
+        }
+
         If ($Save.IsPresent) {[Windows.Forms.SaveFileDialog]$Browser = @{
             CheckPathExists  = !$NoPathCheck.IsPresent
             CreatePrompt     = $CreatePrompt.IsPresent
@@ -4264,7 +4606,7 @@ Function Sync-Ets2ModRepo {
         If ($Days -eq -1) {Write-Log INFO 'Log deletion is disabled'; Return 0}
 
         [DateTime]$Threshold      = [DateTime]::Now.AddDays($Days * -1)
-        [IO.FileInfo[]]$TextFiles = Get-ChildItem "$Global:GameModDirectory\*.txt" -File
+        [IO.FileInfo[]]$TextFiles = Get-ChildItem "$Global:GameModDirectory/*.txt" -File
         [IO.FileInfo[]]$LogFiles  = ForEach ($File in $TextFiles) {
             If ([Regex]::IsMatch($File.Name, "^$Global:SessionId\.log\.txt$")) {Continue}
             If ([Regex]::IsMatch($File.Name, '^[A-F0-9]{8}\.log\.txt$'))       {If ($Days -eq 0 -Or $File.LastWriteTime -lt $Threshold) {$File}}
@@ -4617,14 +4959,14 @@ Function Sync-Ets2ModRepo {
             [PSCustomObject]$Data = $Entry.Value
 
             Write-Log INFO "Import assembly '$AssemblyName'."
-            Write-Host -NoNewline (($T__Tab * 5) + "Assembly: $AssemblyName...".PadRight($LongestAssemblyName))
+            Write-Host -NoNewline (($T__Tab * 5) + 'Assembly: ' + "$AssemblyName...".PadRight($LongestAssemblyName))
 
-            [IO.FileInfo]$AssemblyFile = "$Global:LocalData\$AssemblyName.dll"
+            [IO.FileInfo]$AssemblyFile = "$Global:LocalData/$AssemblyName.dll"
 
             If (!$AssemblyFile.Exists) {
                 Write-Log INFO "Assembly '$AssemblyName' not found in temp directory. Extracting assembly..."
 
-                [Byte[]]$AssemblyBytes = Expand-Base64Item -Base64 $Data
+                [Byte[]]$AssemblyBytes = Expand-Base64Item -Item $Data
 
                 Write-Log INFO "Successfully expanded embedded assembly '$AssemblyName'. Exporting to '$AssemblyFile'."
 
@@ -4648,9 +4990,11 @@ Function Sync-Ets2ModRepo {
     Write-Host -ForegroundColor Green "OK - $($T__StepTimer.ElapsedMilliseconds)ms`n"
 
     [String]$T__SimDir                  = ('Euro Truck Simulator 2', 'American Truck Simulator')[$T__Game -eq 'ATS']
-    [IO.FileInfo]$Global:SessionLog     = [IO.Path]::Combine([Environment]::GetFolderPath('MyDocuments'), $T__SimDir, 'mod', "$Global:SessionId.log.txt")
+    [UInt32]$T__SimAppId                = (227300, 270880)[$T__Game -eq 'ATS']
+    [IO.FileInfo]$Global:SessionLog     = [IO.Path]::Combine((Get-GameUserDirectory $T__SimDir $T__SimAppId), 'mod', "$Global:SessionId.log.txt")
     [Regex]$Global:RxLineEndings        = [Regex]::New('\r\n|\r|\n', 8) # 8 > [Text.RegularExpressions.RegexOptions]::Compiled
-    [IO.DirectoryInfo]$Global:LocalData = "$Env:LOCALAPPDATA\TSExtModMan"
+    [String]$T__DataHome                = ($Env:XDG_DATA_HOME, "$HOME/.local/share")[[String]::IsNullOrWhiteSpace($Env:XDG_DATA_HOME)]
+    [IO.DirectoryInfo]$Global:LocalData = ("$T__DataHome/TSExtModMan", "$Env:LOCALAPPDATA/TSExtModMan")[$IsWindows]
     
     Write-Log INFO "Session started. Session ID '$Global:SessionId'"
 
@@ -4686,32 +5030,87 @@ Function Sync-Ets2ModRepo {
 
     $T__StepTimer.Restart()
     Write-Host "$($T__Tab * 3)Importing assemblies"
-    [String[]]$T__AssemblyList = @(
-        'System.Windows.Forms',
-        'System.IO.Compression.FileSystem',
-        'System.Data.Entity.Design',
-        'System.Net.Http',
-        'PresentationCore',
-        'PresentationFramework'
-    )
-    [String]$T__TypeDef = @(
+    # Windows-only assemblies and P/Invoke wrappers (Forms/WPF dialogs, Win32 console and window APIs) are skipped on other platforms
+    If ($IsWindows) {
+        [String[]]$T__AssemblyList = @(
+            'System.Windows.Forms',
+            'System.IO.Compression.FileSystem',
+            'System.Data.Entity.Design',
+            'System.Net.Http',
+            'PresentationCore',
+            'PresentationFramework'
+        )
+        [String[]]$T__PlatformTypes = @(
+            'public class WindowsAPI {',
+            '    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);',
+            '    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+            '    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+            '}',
+            'public static class ConsoleHelper {',
+            '    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool FlushConsoleInputBuffer(IntPtr hConsoleInput);',
+            '    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);',
+            '    public const int STD_INPUT_HANDLE = -10;',
+            '}'
+        )
+    }
+    Else {
+        [String[]]$T__AssemblyList  = @('System.IO.Compression.FileSystem', 'System.Net.Http')
+        [String[]]$T__PlatformTypes = @()
+    }
+    [String]$T__TypeDef = (@(
         'using System;',
-        'using System.Runtime.InteropServices;',
-        'public class WindowsAPI {',
-        '    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);',
-        '    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
-        '    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
-        '    [DllImport("ntdll.dll")] public static extern uint RtlComputeCrc32(uint dwInitial, byte[] pData, int iLen);',
+        'using System.Collections.Generic;',
+        'using System.Runtime.InteropServices;'
+    ) + $T__PlatformTypes + @(
+        'public static class Crc32Helper {',
+        '    static readonly uint[] Table = BuildTable();',
+        '    static uint[] BuildTable() {',
+        '        uint[] table = new uint[256];',
+        '        for (uint i = 0; i < 256; i++) {',
+        '            uint c = i;',
+        '            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;',
+        '            table[i] = c;',
+        '        }',
+        '        return table;',
+        '    }',
+        '    public static uint Compute(byte[] data, int length) {',
+        '        uint crc = 0xFFFFFFFFu;',
+        '        for (int i = 0; i < length; i++) crc = Table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);',
+        '        return ~crc;',
+        '    }',
         '}',
-        'public static class ConsoleHelper {',
-        '    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool FlushConsoleInputBuffer(IntPtr hConsoleInput);',
-        '    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);',
-        '    public const int STD_INPUT_HANDLE = -10;',
+        'public class BasicPluralizer {',
+        '    static readonly Dictionary<string, string> Irregular = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {',
+        '        {"man", "men"}, {"woman", "women"}, {"child", "children"}, {"person", "people"}, {"foot", "feet"}, {"tooth", "teeth"}, {"mouse", "mice"}',
+        '    };',
+        '    static bool EndsWithAny(string word, params string[] suffixes) {',
+        '        foreach (string suffix in suffixes) if (word.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return true;',
+        '        return false;',
+        '    }',
+        '    public string Pluralize(string word) {',
+        '        if (string.IsNullOrEmpty(word)) return word;',
+        '        string plural;',
+        '        if (Irregular.TryGetValue(word, out plural)) return plural;',
+        '        if (EndsWithAny(word, "s", "x", "z", "ch", "sh")) return word + "es";',
+        '        if (word.Length > 1 && EndsWithAny(word, "y") && "aeiou".IndexOf(char.ToLowerInvariant(word[word.Length - 2])) < 0) return word.Substring(0, word.Length - 1) + "ies";',
+        '        return word + "s";',
+        '    }',
+        '    public string Singularize(string word) {',
+        '        if (string.IsNullOrEmpty(word)) return word;',
+        '        foreach (KeyValuePair<string, string> pair in Irregular) if (word.Equals(pair.Value, StringComparison.OrdinalIgnoreCase)) return pair.Key;',
+        '        if (word.Length > 3 && EndsWithAny(word, "ies")) return word.Substring(0, word.Length - 3) + "y";',
+        '        if (word.Length > 3 && EndsWithAny(word, "ses", "xes", "zes", "ches", "shes")) return word.Substring(0, word.Length - 2);',
+        '        if (word.Length > 1 && EndsWithAny(word, "s") && !EndsWithAny(word, "ss", "us", "is")) return word.Substring(0, word.Length - 1);',
+        '        return word;',
+        '    }',
+        '    public bool IsSingular(string word) {',
+        '        return string.Equals(Singularize(word), word, StringComparison.OrdinalIgnoreCase);',
+        '    }',
         '}',
         'public enum DeleteDisabledOptions {Off = 0, ManagedOnly = 1, All = 2}',
         'public enum ModUpdateState {Installing = 0, Repairing = 1, Updating = 2, Validating = 3, Reinstalling = 4}',
         'public enum ModRepairAction {None = 0, Entry = 1, File = 2}'
-    ) -Join "`n"
+    )) -Join "`n"
 
     [Hashtable]$T__EmbeddedAssemblies = @{
         SiiDecryptSharp = [PSCustomObject]@{
@@ -4816,7 +5215,6 @@ Function Sync-Ets2ModRepo {
     #endregion
 
     #region Global Assignments
-
     Write-Host -ForegroundColor Green "$($T__Tab * 5)$($T__StepTimer.ElapsedMilliseconds)ms`n"
     $T__StepTimer.Restart()
 
@@ -4875,29 +5273,45 @@ Function Sync-Ets2ModRepo {
         }
     }
 
-    [__ComObject]$Global:wScriptShell                                                        = New-Object -Com wScript.Shell
-    [Security.Cryptography.SHA1CryptoServiceProvider]$Global:CryptoProvider                  = [Security.Cryptography.SHA1CryptoServiceProvider]::New()
-    [Data.Entity.Design.PluralizationServices.PluralizationService]$Global:PluralizerService = [Data.Entity.Design.PluralizationServices.PluralizationService]::CreateService($Global:CurrentCulture)
+    [Security.Cryptography.SHA1CryptoServiceProvider]$Global:CryptoProvider = [Security.Cryptography.SHA1CryptoServiceProvider]::New()
+
+    If ($IsWindows) {[__ComObject]$Global:wScriptShell = New-Object -Com wScript.Shell}
+    Else {
+        # Remember the terminal's X11 window so Set-ForegroundWindow can bring it back to the front (optional, requires xdotool or wmctrl)
+        [String]$Global:TerminalWindowId = $Env:WINDOWID
+        If (!$Global:TerminalWindowId -And $Env:DISPLAY -And (Get-Command xdotool -CommandType Application -ErrorAction SilentlyContinue)) {
+            Try   {$Global:TerminalWindowId = (& xdotool getactivewindow 2>$Null) -Join ''}
+            Catch {Write-Log WARN "Failed to query the active window: $($_.Exception.Message)"}
+        }
+    }
+
+    # .NET Core has no System.Data.Entity.Design - fall back to the built-in basic English pluralizer
+    Try   {$Global:PluralizerService = [Data.Entity.Design.PluralizationServices.PluralizationService]::CreateService($Global:CurrentCulture)}
+    Catch {
+        Write-Log INFO "System pluralization service unavailable ($($_.Exception.Message)). Using the built-in pluralizer."
+        $Global:PluralizerService = [BasicPluralizer]::New()
+    }
     
     [Hashtable]$Global:TitleSpecifics           = $Global:AllGameInfo[$T__Game]
     [UInt32]$Global:GameAppId                   = $Global:TitleSpecifics.AppId
     [String]$Global:GameName                    = $Global:TitleSpecifics.Name
     [String]$Global:GameNameShort               = $Global:TitleSpecifics.Short
     [String]$Global:GameProcess                 = $Global:TitleSpecifics.Process
-    [IO.DirectoryInfo]$Global:GameRootDirectory = [Environment]::GetFolderPath('MyDocuments') + "\$Global:GameName"
-    [IO.FileInfo]$Global:GameLogPath            = "$Global:GameRootDirectory\game.log.txt"
-    [IO.FileInfo]$Global:GameConfigPath         = "$Global:GameRootDirectory\config.cfg"
-    [IO.DirectoryInfo]$Global:GameModDirectory  = "$Global:GameRootDirectory\mod"
+    [IO.DirectoryInfo]$Global:GameRootDirectory = Get-GameUserDirectory $Global:GameName $Global:GameAppId
+    [IO.FileInfo]$Global:GameLogPath            = "$Global:GameRootDirectory/game.log.txt"
+    [IO.FileInfo]$Global:GameConfigPath         = "$Global:GameRootDirectory/config.cfg"
+    [IO.DirectoryInfo]$Global:GameModDirectory  = "$Global:GameRootDirectory/mod"
     
     [IO.Directory]::SetCurrentDirectory((Set-Location $Global:GameModDirectory -PassThru))
 
     [Bool]$Global:NoUpdate   = $False
     [Bool]$Global:UpdateAll  = $False
     [Bool]$Global:MenuToggle = $False
+
+    [UInt16]$MaxPreviewLength = 50
     #endregion
 
     #region Steam Data
-
     Write-Host -ForegroundColor Green "OK - $($T__StepTimer.ElapsedMilliseconds)ms"
     $T__StepTimer.Restart()
 
@@ -4910,7 +5324,7 @@ Function Sync-Ets2ModRepo {
     Write-Ansi "$($T__Tab * 6)Steam user ID:       <green>$Global:SteamAlias ($Global:SteamId)<R>"
 
     [String]$Global:GameLaunchOptions = Get-SteamLaunchOptions -Raw
-    Write-Ansi "$($T__Tab * 6)Game launch options: <green>$Global:GameLaunchOptions <R>"
+    Write-Ansi "$($T__Tab * 6)Game launch options: <green>$($Global:GameLaunchOptions.Substring(0, [Math]::Min($MaxPreviewLength, $Global:GameLaunchOptions.Length)) + '[...]') <R>"
 
     [IO.DirectoryInfo]$Global:GameInstallDirectory, [IO.DirectoryInfo]$Global:WorkshopDirectory = Get-GameDirectory -Both
     Write-Ansi "$($T__Tab * 6)Game install folder: <green>$Global:GameInstallDirectory <R>"
@@ -4928,14 +5342,14 @@ Function Sync-Ets2ModRepo {
     #region Persistent Data
 
     Write-Host "$($T__Tab * 5)Persistent data:"
-    [Hashtable]$T__PersistentData = Read-AllEmbeddedValues
+    [Hashtable]$T__PersistentData = Read-AllEmbeddedValues -IncludeVersionIndex
 
     ForEach ($T__Key in $Global:DataIndices.Keys) {
         Write-Host -NoNewline "$($T__Tab * 6)$($T__Key.PadRight(20)): "
         [String]$T__Var          = "$T__Key"
         [PSVariable]$T__SetValue = Set-Variable $T__Var ($T__PersistentData.$T__Key -As $Global:DataIndices.$T__Key.Type) -Force -PassThru -Scope Global
         
-        Write-Host -ForegroundColor Green (([String]$T__SetValue.Value).Substring(0, [Math]::Min(20, ([String]$T__SetValue.Value).Length)) + '[...]')
+        Write-Host -ForegroundColor Green (([String]$T__SetValue.Value).Substring(0, [Math]::Min($MaxPreviewLength, ([String]$T__SetValue.Value).Length)) + '[...]')
     }
 
     Write-EmbeddedValue $Global:DataIndices.TargetGame.Index $Global:TargetGame
@@ -4973,9 +5387,19 @@ Function Sync-Ets2ModRepo {
     [UInt16]$Global:WndWidth     = ($WndX, $Global:MinWndWidth)[$WndX -lt $Global:MinWndWidth]
     [UInt16]$Global:WndHeight    = ($WndY, $Global:MinWndHeight)[$WndY -lt $Global:MinWndHeight]
 
-    [Console]::SetWindowSize($Global:WndWidth, $Global:WndHeight)
+    If ($IsWindows) {[Console]::SetWindowSize($Global:WndWidth, $Global:WndHeight)}
+    Else {
+        # The .NET API cannot resize terminal windows on Linux. Request it with the xterm window manipulation sequence, which terminals that do not support it ignore.
+        [Console]::Write("`e[8;$Global:WndHeight;$($Global:WndWidth)t")
+        Start-Sleep -Milliseconds 250
+
+        If ([Console]::WindowWidth -lt $Global:MinWndWidth -Or [Console]::WindowHeight -lt $Global:MinWndHeight) {
+            Write-Log WARN "Terminal size is $([Console]::WindowWidth)x$([Console]::WindowHeight). A size of at least $($Global:MinWndWidth)x$($Global:MinWndHeight) is recommended to prevent layout problems."
+            Write-Host -ForegroundColor Yellow "`n$($T__Tab * 5)Terminal is $([Console]::WindowWidth)x$([Console]::WindowHeight) - resize to at least $($Global:MinWndWidth)x$($Global:MinWndHeight) to avoid layout problems."
+        }
+    }
     
-    If (!$Global:GameModDirectory.Exists)                    {Wait-WriteAndExit " Startup aborted - Cannot locate the $Global:GameNameShort mod directory:`n     '$Global:GameModDirectory' `n Verify that $Global:GameName is correctly installed and try again."}
+    If (!$Global:GameModDirectory.Exists) {Wait-WriteAndExit " Startup aborted - Cannot locate the $Global:GameNameShort mod directory:`n     '$Global:GameModDirectory' `n Verify that $Global:GameName is correctly installed and try again."}
     If ($PSScriptRoot -ne $Global:GameModDirectory.FullName) {
         If (!(Move-SelfToModDirectory)) {Wait-WriteAndExit "Startup aborted - Invalid script location.`n Unable to fix automatically.`n '$Global:ScriptPath' must be manually placed in '$Global:GameModDirectory' to run."}
         Else                            {Exit}
@@ -4987,7 +5411,7 @@ Function Sync-Ets2ModRepo {
 
     #region Repo & Game Data
     Write-Host -NoNewline "$($T__Tab * 5)Repo and Game Data...      "
-    If (!$Global:RepositoryUrl -Or $Global:RepositoryUrl -eq 'http://your.domain/repo') {
+    If ([String]::IsNullOrWhiteSpace($Global:RepositoryUrl) -Or $Global:RepositoryUrl -eq 'http://your.domain/repo') {
         Write-Log WARN 'No repository URL specified.'
        
         $T__LoadTimer.Stop()
@@ -4999,7 +5423,7 @@ Function Sync-Ets2ModRepo {
             $Global:OfflineMode = $True
             $Global:NoUpdate    = $True
 
-            Switch ($Global:OfflineData | ConvertFrom-Json) {
+            Switch (ConvertFrom-Json -InputObject $Global:OfflineData) {
                 {[String]::IsNullOrWhiteSpace($_)} {
                     Write-Log ERROR 'No offline data available. Terminating session.'
                     Wait-WriteAndExit ' Unable to retrieve repository information. No offline data available.'
@@ -5015,7 +5439,7 @@ Function Sync-Ets2ModRepo {
         Try {
             [PSCustomObject]$Global:RepositoryInfo = Get-RepositoryInfo
             Try {
-                Switch ($Global:RepositoryInfo | ConvertTo-Json -Compress) {
+                Switch (ConvertTo-Json -InputObject $Global:RepositoryInfo -Compress) {
                     {[String]::IsNullOrWhiteSpace($_)} {Throw 'No repository data.'}
                     Default                            {[String]$Global:OfflineData = $_; Break}
                 }
@@ -5027,7 +5451,7 @@ Function Sync-Ets2ModRepo {
         Catch {
             $Global:OfflineMode = $True
             $Global:NoUpdate    = $True
-            Switch ($Global:OfflineData | ConvertFrom-Json) {
+            Switch (ConvertFrom-Json -InputObject $Global:OfflineData) {
                 {[String]::IsNullOrWhiteSpace($_)} {
                     Write-Log ERROR 'No offline data available. Terminating session.'
                     Wait-WriteAndExit ' Unable to retrieve repository information. No offline data available.'
@@ -5039,7 +5463,7 @@ Function Sync-Ets2ModRepo {
         }
     }
 
-    [IO.FileInfo]$Global:TempProfileUnit = "$Global:LocalData\profile.sii"
+    [IO.FileInfo]$Global:TempProfileUnit = "$Global:LocalData/profile.sii"
     [Bool]$Global:DeleteDisabled         = [Int]$Global:DdSel -ne 0
     [String[]]$Global:AllLoadOrders      = Get-LoadOrderList
     [Hashtable]$Global:GameConfigData    = Get-GameConfig
@@ -5069,7 +5493,7 @@ Function Sync-Ets2ModRepo {
         Title       = ($Null, '[Experimental] ')[$Global:IsExperimental] + "TruckSim External Mod Manager"
         ShortTitle  = 'TSExtModMan'
         Version     = "$Global:ScriptVersion" + ($Null, " (EXPERIMENTAL - Rev. $Global:Revision)")[$Global:IsExperimental]
-        VersionDate = '2026.12.06'
+        VersionDate = '2026.12.08'
         GitHub      = 'https://github.com/RainBawZ/ETS2ExternalModManager/'
         Contact     = 'Discord - @realtam'
     }
@@ -5077,12 +5501,15 @@ Function Sync-Ets2ModRepo {
     [String[]]$Global:RevisionNotes = @()
     [String[]]$Global:UpdateNotes = @(
        # '- TODO: First-time Game profile selection is now automatic. Selects the most recently modified profile.'
-        '- Fixed crash when processing Steam Library VDF data in certain scenarios.',
-        '- Fixed bug causing box drawing misalignment when updating/repairing existing mods.',
-        '- Internal improvements and optimizations.'
+        '- Added experimental Linux support.',
+        '- Fixed crash when importing embedded Base64 assemblies.',
+        '- Fixed self-update functionality.',
+        '- Fixed bug causing script version to not load.',
+        '- Fixed text padding issue in loading screen.',
+        '- Improved UI box drawing.',
+        '- Improved repository URL validation.'
     )
     [String[]]$Global:KnownIssues = @(
-        '- Self-update functionality does not work.',
         '- Script restarts instead of exiting after completion if the active profile was changed earlier in the session.',
         '- Automatic moving of the script if misplaced does not work.'
     )
@@ -5107,10 +5534,10 @@ Function Sync-Ets2ModRepo {
     [String]$Global:ActiveProfile     = Get-ActiveProfile
     [String]$Global:ActiveProfileName = Convert-ProfileFolderName
 
-    If ($Global:ActiveProfile.StartsWith('CLOUD:')) {[IO.DirectoryInfo]$Global:ProfilePath = "$Global:GameCloudRootDirectory\profiles\$($Global:ActiveProfile.Substring(6))"}
-    Else                                            {[IO.DirectoryInfo]$Global:ProfilePath = "$Global:GameRootDirectory\profiles\$Global:ActiveProfile"}
+    If ($Global:ActiveProfile.StartsWith('CLOUD:')) {[IO.DirectoryInfo]$Global:ProfilePath = "$Global:GameCloudRootDirectory/profiles/$($Global:ActiveProfile.Substring(6))"}
+    Else                                            {[IO.DirectoryInfo]$Global:ProfilePath = "$Global:GameRootDirectory/profiles/$Global:ActiveProfile"}
     
-    [IO.FileInfo]$Global:ProfileUnit = "$Global:ProfilePath\profile.sii"
+    [IO.FileInfo]$Global:ProfileUnit = "$Global:ProfilePath/profile.sii"
 
     Update-ProtectedVars
 
@@ -5241,6 +5668,48 @@ Function Sync-Ets2ModRepo {
     #endregion
 
     #region ModUpdate Init
+    [Hashtable]$UiBox = @{
+        # Box drawing characters for UI elements. Ranges: 0x2500 > 0x256C and 0x2573 > 0x257F
+        LightH          = [Char]0x2500; HeavyH          = [Char]0x2501; LightV          = [Char]0x2502; HeavyV          = [Char]0x2503
+        Light3DashH     = [Char]0x2504; Heavy3DashH     = [Char]0x2505; Light3DashV     = [Char]0x2506; Heavy3DashV     = [Char]0x2507
+        Light4DashH     = [Char]0x2508; Heavy4DashH     = [Char]0x2509; Light4DashV     = [Char]0x250A; Heavy4DashV     = [Char]0x250B
+        LightD_R        = [Char]0x250C; LightD_HeavyR   = [Char]0x250D; HeavyD_LightR   = [Char]0x250E; HeavyD_R        = [Char]0x250F
+        LightD_L        = [Char]0x2510; LightD_HeavyL   = [Char]0x2511; HeavyD_LightL   = [Char]0x2512; HeavyD_L        = [Char]0x2513
+        LightU_R        = [Char]0x2514; LightU_HeavyR   = [Char]0x2515; HeavyU_LightR   = [Char]0x2516; HeavyU_R        = [Char]0x2517
+        LightU_L        = [Char]0x2518; LightU_HeavyL   = [Char]0x2519; HeavyU_LightL   = [Char]0x251A; HeavyU_L        = [Char]0x251B
+        LightV_R        = [Char]0x251C; LightV_HeavyR   = [Char]0x251D; HeavyU_LightRD  = [Char]0x251E; HeavyD_LightRU  = [Char]0x251F
+        HeavyV_LightR   = [Char]0x2520; LightD_HeavyRU  = [Char]0x2521; LightU_HeavyRD  = [Char]0x2522; HeavyV_R        = [Char]0x2523
+        LightV_L        = [Char]0x2524; LightV_HeavyL   = [Char]0x2525; HeavyU_LightLD  = [Char]0x2526; HeavyD_LightLU  = [Char]0x2527
+        HeavyV_LightL   = [Char]0x2528; LightD_HeavyLU  = [Char]0x2529; LightU_HeavyLD  = [Char]0x252A; HeavyV_L        = [Char]0x252B
+        LightD_H        = [Char]0x252C; HeavyL_LightRD  = [Char]0x252D; HeavyR_LightLD  = [Char]0x252E; LightD_HeavyH   = [Char]0x252F
+        HeavyD_LightH   = [Char]0x2530; LightR_HeavyLD  = [Char]0x2531; LightL_HeavyRD  = [Char]0x2532; HeavyD_H        = [Char]0x2533
+        LightU_H        = [Char]0x2534; HeavyL_LightRU  = [Char]0x2535; HeavyR_LightLU  = [Char]0x2536; LightU_HeavyH   = [Char]0x2537
+        HeavyU_LightH   = [Char]0x2538; LightR_HeavyLU  = [Char]0x2539; LightL_HeavyRU  = [Char]0x253A; HeavyU_H        = [Char]0x253B
+        LightV_H        = [Char]0x253C; HeavyL_LightRV  = [Char]0x253D; HeavyR_LightLV  = [Char]0x253E; LightV_HeavyH   = [Char]0x253F
+        HeavyU_LightDH  = [Char]0x2540; HeavyD_LightUH  = [Char]0x2541; HeavyV_LightH   = [Char]0x2542; HeavyLU_LightRD = [Char]0x2543
+        HeavyRU_LightLD = [Char]0x2544; HeavyLD_LightRU = [Char]0x2545; HeavyRD_LightLU = [Char]0x2546; LightD_HeavyUH  = [Char]0x2547
+        LightU_HeavyDH  = [Char]0x2548; LightR_HeavyLV  = [Char]0x2549; LightL_HeavyRV  = [Char]0x254A; HeavyV_H        = [Char]0x254B
+        Light2DashH     = [Char]0x254C; Heavy2DashH     = [Char]0x254D; Light2DashV     = [Char]0x254E; Heavy2DashV     = [Char]0x254F
+        DoubleH         = [Char]0x2550; DoubleV         = [Char]0x2551; SingleD_DoubleR = [Char]0x2552; DoubleD_SingleR = [Char]0x2553
+        DoubleD_R       = [Char]0x2554; SingleD_DoubleL = [Char]0x2555; DoubleD_SingleL = [Char]0x2556; DoubleD_L       = [Char]0x2557
+        SingleU_DoubleR = [Char]0x2558; DoubleU_SingleR = [Char]0x2559; DoubleU_R       = [Char]0x255A; SingleU_DoubleL = [Char]0x255B
+        DoubleU_SingleL = [Char]0x255C; DoubleU_L       = [Char]0x255D; SingleV_DoubleR = [Char]0x255E; DoubleV_SingleR = [Char]0x255F
+        DoubleV_R       = [Char]0x2560; SingleV_DoubleL = [Char]0x2561; DoubleV_SingleL = [Char]0x2562; DoubleV_L       = [Char]0x2563
+        SingleD_DoubleH = [Char]0x2564; DoubleD_SingleH = [Char]0x2565; DoubleD_H       = [Char]0x2566; SingleU_DoubleH = [Char]0x2567
+        DoubleU_SingleH = [Char]0x2568; DoubleU_H       = [Char]0x2569; SingleV_DoubleH = [Char]0x256A; DoubleV_SingleH = [Char]0x256B
+        DoubleV_H       = [Char]0x256C; LightL          = [Char]0x2574; LightU          = [Char]0x2575; LightR          = [Char]0x2576
+        LightD          = [Char]0x2577; HeavyL          = [Char]0x2578; HeavyU          = [Char]0x2579; HeavyR          = [Char]0x257A
+        HeavyD          = [Char]0x257B; LightL_HeavyR   = [Char]0x257C; LightU_HeavyD   = [Char]0x257D; HeavyL_LightR   = [Char]0x257E
+        HeavyU_LightD   = [Char]0x257F; LightDiagCross  = [Char]0x2573
+    }
+    # Convert all UiBox entries to strings to ensure consistent formatting
+    ForEach ($Key in $UiBox.Clone().Keys) {$UiBox[$Key] = [String]$UiBox[$Key]}
+
+    # Define trailing and leading double and light vertical line strings for UI formatting
+    [String]$DoubleV_Trail = ' ' + $UiBox.DoubleV
+    [String]$DoubleV_Lead  = $UiBox.DoubleV + ' '
+    [String]$LightV_Lead   = $UiBox.LightV  + ' '
+
     Try {
         [Hashtable]$Global:LoadOrderData, [String]$Global:LoadOrderText = Get-LoadOrderData -Raw -Data
         [UInt16]$Global:ActiveModsCount  = (($Global:LoadOrderText -Split "`n", 2)[0] -Split ':', 2)[-1].Trim()
@@ -5318,31 +5787,10 @@ Function Sync-Ets2ModRepo {
     $LongestName      = ($Names + $Global:OnlineData.PSObject.Properties.Value.Name | Sort-Object Length)[-1].Length + 3
     $L_LongestVersion = [Math]::Max(3, ($Versions | Sort-Object Length)[-1].Length + 1)
     $E_LongestVersion = [Math]::Max('Current'.Length, ($Global:OnlineData.PSObject.Properties.Value.VersionStr | Sort-Object Length)[-1].Length + 1)
-
-    # ╔ 0x2554
-    # ╚ 0x255A
-    # ║ 0x2551
-    # ╟ 0x255F
-    # ╢ 0x2562
-    # ╤ 0x2564
-    # ═ 0x2550
-    # ╗ 0x2557
-    # ╝ 0x255D
-    # │ 0x2502
-    # ┼ 0x253C
-    # ┴ 0x2534
-    # ─ 0x2500
-    # ┬ 0x252C
-    # ├ 0x251C
-    # ┤ 0x2524
-    # TODO: Make box drawing characters dynamic to avoid storing as plaintext in the script.
-    [Hashtable]$Global:UiBoxDrawing = @{
-        
-    }
-
-    [String]$Global:UiRowLine = [Char]0x255F + ($Global:UiLine * 7) + [Char]0x253C + ($Global:UiLine * ($LongestName + 1)) + [Char]0x253C + ($Global:UiLine * ($L_LongestVersion + 1)) + [Char]0x253C + ($Global:UiLine * ($E_LongestVersion + 1)) + [Char]0x253C + ($Global:UiLine * 50) + [Char]0x2562
-    [String]$Global:UiRowTop  = $Global:UiRowLine.Replace([Char]0x253C, [Char]0x2564).Replace([Char]0x255F, [Char]0x2554).Replace([Char]0x2562, [Char]0x2557).Replace($Global:UiLine, [Char]0x2550)
-    [String]$Global:UiRowEnd  = $Global:UiRowLine.Replace([Char]0x253C, [Char]0x2550).Replace([Char]0x255F, [Char]0x255A).Replace([Char]0x2562, [Char]0x255D).Replace($Global:UiLine, [Char]0x2550)
+    
+    [String]$Global:UiRowLine = $UiBox.DoubleV_SingleR + ($Global:UiLine * 7) + $UiBox.LightV_H + ($Global:UiLine * ($LongestName + 1)) + $UiBox.LightV_H + ($Global:UiLine * ($L_LongestVersion + 1)) + $UiBox.LightV_H + ($Global:UiLine * ($E_LongestVersion + 1)) + $UiBox.LightV_H + ($Global:UiLine * 50) + $UiBox.DoubleV_SingleL
+    [String]$Global:UiRowTop  = $Global:UiRowLine.Replace($UiBox.LightV_H, $UiBox.SingleD_DoubleH).Replace($UiBox.DoubleV_SingleR, $UiBox.DoubleD_R).Replace($UiBox.DoubleV_SingleL, $UiBox.DoubleD_L).Replace($Global:UiLine, $UiBox.DoubleH)
+    [String]$Global:UiRowEnd  = $Global:UiRowLine.Replace($UiBox.LightV_H, $UiBox.DoubleH).Replace($UiBox.DoubleV_SingleR, $UiBox.DoubleU_R).Replace($UiBox.DoubleV_SingleL, $UiBox.DoubleU_L).Replace($Global:UiLine, $UiBox.DoubleH)
     
     Write-Log INFO 'ModUpdateInit | Prepared text formatting data.'
     Write-Log INFO 'ModUpdateInit | Ready.'
@@ -5363,7 +5811,7 @@ Function Sync-Ets2ModRepo {
     }
 
     If ($Global:ValidateInstall) {
-        Start-Process "steam://validate/$Global:GameAppId" -
+        Open-External "steam://validate/$Global:GameAppId"
         Write-Log INFO 'ModUpdateInit | Started game file integrity check (Steam).'
         Write-Host ' Started Steam game file validation.'
         Start-Sleep 1
@@ -5380,7 +5828,7 @@ Function Sync-Ets2ModRepo {
     Write-Ansi ("`n$Global:UiTab" + "Active $Global:GameNameShort profile: ".PadRight($ActiveDataPadding) + "<Green>$Global:ActiveProfileName<R>")    
     Write-Ansi ($Global:UiTab + 'Active load order: '.PadRight($ActiveDataPadding) + "<Green>$Global:LoadOrder<R>")
     Write-Host $Global:UIRowTop
-    Write-Host ("$([Char]0x2551) " + 'No.'.PadRight(6) + "$([Char]0x2502) " + 'Mod'.PadRight($LongestName) + "$([Char]0x2502) " + 'Installed'.PadRight($L_LongestVersion) + "$([Char]0x2502) " + 'Current'.PadRight($E_LongestVersion) + "$([Char]0x2502) " + 'Status'.PadRight(48) + " $([Char]0x2551)")
+    Write-Host ($DoubleV_Lead + 'No.'.PadRight(6) + $LightV_Lead + 'Mod'.PadRight($LongestName) + $LightV_Lead + 'Installed'.PadRight($L_LongestVersion) + $LightV_Lead + 'Current'.PadRight($E_LongestVersion) + $LightV_Lead + 'Status'.PadRight(48) + $DoubleV_Trail)
     Write-Host $Global:UIRowLine
     #endregion
 
@@ -5396,7 +5844,7 @@ Function Sync-Ets2ModRepo {
         [String]$ModCountStr     = "$ModCounter".PadLeft(2) + "/$TotalMods"
         [String]$LogModName      = "Mod[{0}]('{1}')" -f $ModCounter, $CurrentMod.Name
 
-        Write-Host -NoNewline ("$([Char]0x2551) " + $ModCountStr.PadRight(6) + "$([Char]0x2502) " + $CurrentMod.Title.PadRight($LongestName) + "$([Char]0x2502) ")
+        Write-Host -NoNewline ($DoubleV_Lead + $ModCountStr.PadRight(6) + $LightV_Lead + $CurrentMod.Title.PadRight($LongestName) + $LightV_Lead)
 
         [ModUpdateState]$Status = ([Bool]$LocalMod.Version, [IO.File]::Exists($CurrentMod.FileName) | Group-Object | Where-Object {$_.Name -eq 'True'}).Count
         Switch ($Status) {
@@ -5405,7 +5853,7 @@ Function Sync-Ets2ModRepo {
             'Updating'   {Write-Host -NoNewline $LocalMod.VersionStr.PadRight($L_LongestVersion); Break}
             Default      {Write-Log WARN "$LogModName | Unexpected ModUpdateState '$_'."; Write-Host -NoNewline '???'.PadRight($L_LongestVersion); Break}
         }
-        Write-Host -NoNewline "$([Char]0x2502) "
+        Write-Host -NoNewline $DoubleV_Lead
         
         Switch ($Repair) {
             'None'  {Write-Log INFO "$LogModName | No local problems detected."; Break}
@@ -5416,12 +5864,12 @@ Function Sync-Ets2ModRepo {
 
         [ConsoleColor]$VersionColor = ([ConsoleColor]::Green, [ConsoleColor]::White)[($LocalMod.Version -ge $CurrentMod.Version)]
         Write-Host -NoNewline -ForegroundColor $VersionColor $CurrentMod.VersionStr.PadRight($E_LongestVersion)
-        Write-Host -NoNewline "$([Char]0x2502) "
+        Write-Host -NoNewline $DoubleV_Lead
 
         If ($CurrentMod.Name -In $PreviousProgress) {
             Write-Log INFO "$LogModName | Skipped - Already processed."
             Write-Host -NoNewline -ForegroundColor Green 'Up to date'.PadRight(48)
-            Write-Host " $([Char]0x2551)"
+            Write-Host $DoubleV_Trail
 
             $NewVersions += ($CurrentMod.Name, $CurrentMod.VersionStr) -Join '='
 
@@ -5441,31 +5889,24 @@ Function Sync-Ets2ModRepo {
                 If ($Repair -eq 'File')  {Write-Log WARN "$LogModName | Cannot perform repair - The file was skipped (not in load order)."}
                 Else                     {Write-Log INFO "$LogModName | Skipped - Not in load order."}
                 Write-Host -NoNewline -ForegroundColor DarkGray 'Skipped - Not in load order'.PadRight(48)
-                Write-Host " $([Char]0x2551)"
+                Write-Host $DoubleV_Trail
     
                 If (!$Global:DeleteDisabled) {$NewVersions += ($CurrentMod.Name, $CurrentMod.VersionStr) -Join '='}
     
                 Continue
             }
 
-            Write-Host -NoNewline (("$([ModUpdateState]::Validating)...", "$Status...")[$Repair -ne 'None' -Or !$Global:ValidateMods]).PadRight(48)
-            Write-Host -NoNewline " $([Char]0x2551)"
+            Write-Host -NoNewline ((("$([ModUpdateState]::Validating)...", "$Status...")[$Repair -ne 'None' -Or !$Global:ValidateMods]).PadRight(48) + $DoubleV_Trail)
 
-            If ($Global:ValidateMods) {
-                Write-Log INFO "$LogModName | Validating mod file."
-                [Bool]$ModIntegrity = Test-FileHash $CurrentMod.FileName $CurrentMod.Hash $CurrentMod.Size
-            }
-            Else {
-                Write-Log INFO "$LogModName | Skipping mod file validation - Mod file validation is disabled."
-                [Bool]$ModIntegrity = $True
-            }
+            [Bool]$ModIntegrity = If ($Global:ValidateMods) {Write-Log INFO "$LogModName | Validating mod file."; Test-FileHash $CurrentMod.FileName $CurrentMod.Hash $CurrentMod.Size}
+            Else                                            {Write-Log INFO "$LogModName | Skipping mod file validation - Mod file validation is disabled."; $True}
 
             If (!($ModIntegrity)) {
                 If ($Repair -eq 'None') {
                     Write-Log WARN "$LogModName | Validation failed. Reinstalling."
                     [Console]::SetCursorPosition($xPos, [Console]::CursorTop)
                     Write-Host -NoNewline -ForegroundColor Red 'Validation failed.'.PadRight(48)
-                    Write-Host -NoNewline " $([Char]0x2551)"
+                    Write-Host -NoNewline $DoubleV_Trail
                     $Status = [ModUpdateState]::Reinstalling
 
                     Start-Sleep 1
@@ -5478,7 +5919,7 @@ Function Sync-Ets2ModRepo {
                 Write-Log INFO "$LogModName | $ResultString"
                 [Console]::SetCursorPosition($xPos, [Console]::CursorTop)
                 Write-Host -NoNewline -ForegroundColor Green $ResultString.PadRight(48)
-                Write-Host " $([Char]0x2551)"
+                Write-Host $DoubleV_Trail
 
                 $NewVersions += ($CurrentMod.Name, $CurrentMod.VersionStr) -Join '='
 
@@ -5490,16 +5931,10 @@ Function Sync-Ets2ModRepo {
         If ($LocalMod.Version -lt $CurrentMod.Version -Or $Repair -eq 'Entry') {
             Try {
                 [Console]::SetCursorPosition($xPos, [Console]::CursorTop)
-                Write-Host -NoNewline ('Preparing...'.PadRight(48) + " $([Char]0x2551)")
+                Write-Host -NoNewline ('Preparing...'.PadRight(48) + $DoubleV_Trail)
 
-                If ($Global:ValidateMods) {
-                    Write-Log INFO "$LogModName | Validating mod file."
-                    [Bool]$ModIntegrity = Test-FileHash $CurrentMod.FileName $CurrentMod.Hash $CurrentMod.Size
-                }
-                Else {
-                    Write-Log INFO "$LogModName | Skipping mod file validation - Mod file validation disabled by user."
-                    [Bool]$ModIntegrity = $True
-                }
+                [Bool]$ModIntegrity = If ($Global:ValidateMods) {Write-Log INFO "$LogModName | Validating mod file."; Test-FileHash $CurrentMod.FileName $CurrentMod.Hash $CurrentMod.Size}
+                Else                                            {Write-Log INFO "$LogModName | Skipping mod file validation - Mod file validation disabled by user."; $True}
 
                 If (!$ModIntegrity) {
 
@@ -5508,7 +5943,7 @@ Function Sync-Ets2ModRepo {
                         Else                     {Write-Log INFO "$LogModName | Skipped - Not in load order."}
                         [Console]::SetCursorPosition($xPos, [Console]::CursorTop)
                         Write-Host -NoNewline -ForegroundColor DarkGray 'Skipped - Not in load order'.PadRight(48)
-                        Write-Host " $([Char]0x2551)"
+                        Write-Host $DoubleV_Trail
             
                         If (!$Global:DeleteDisabled) {$NewVersions += ($CurrentMod.Name, $CurrentMod.VersionStr) -Join '='}
             
@@ -5518,7 +5953,7 @@ Function Sync-Ets2ModRepo {
                     If (!(Test-FreeDiskSpace $CurrentMod.Size)) {
                         Write-Log ERROR "$LogModName | Insufficient disk space to perform update. Requires $([Math]::Round($CurrentMod.Size / 1MB, 2)) MB."
                         Write-Host -NoNewline -ForegroundColor Red 'Failed - Insufficient disk space'.PadRight(48)
-                        Write-Host " $([Char]0x2551)"
+                        Write-Host $DoubleV_Trail
 
                         $Failures++
                         Continue
@@ -5551,18 +5986,18 @@ Function Sync-Ets2ModRepo {
                         'Reinstalling' {Write-Host -NoNewline -ForegroundColor Green "Reinstalled    ($Result)".PadRight(48); Break}
                         Default        {Write-Host -NoNewline -ForegroundColor Green "Unknown        ($Result)".PadRight(48); Break}
                     }
-                    Write-Host " $([Char]0x2551)"
+                    Write-Host $DoubleV_Trail
                 }
                 Else {
                     If ($Repair -eq 'Entry') {Write-Log INFO "$LogModName | Entry repair successful."}
                     [Console]::SetCursorPosition($xPos, [Console]::CursorTop)
                     Write-Host -NoNewline -ForegroundColor Green 'Repaired       '.PadRight(48)
-                    Write-Host " $([Char]0x2551)"
+                    Write-Host $DoubleV_Trail
                 }
 
                 Write-Log INFO "$LogModName | Processed successfully. $Result"
                 
-                Set-Utf8Content progress.tmp "$($CurrentMod.Name)" -Append
+                Set-Utf8Content progress.tmp $CurrentMod.Name -Append
 
                 $NewVersions    += ($CurrentMod.Name, $CurrentMod.VersionStr) -Join '='
                 $DownloadedData += $NewSize - $OriginalSize
@@ -5573,7 +6008,7 @@ Function Sync-Ets2ModRepo {
                 Else                                   {Write-Log ERROR "$LogModName | Failed - $($_.Exception.Message)"}
 
                 Write-HostX $xPos -Color Red "Failed. See $($Global:SessionLog.Name)".PadRight(48)
-                Write-Host " $([Char]0x2551)"
+                Write-Host $DoubleV_Trail
 
                 $OldFile.Refresh()
                 If ([IO.File]::Exists($CurrentMod.FileName)) {Remove-Item $CurrentMod.FileName @Ri_RenGlobal}
@@ -5587,7 +6022,7 @@ Function Sync-Ets2ModRepo {
     #endregion
 
     #region Finalization
-    Write-Host ($Global:UiRowLine -Replace "$([Char]0x253C)", "$([Char]0x2534)")
+    Write-Host ($Global:UiRowLine -Replace $UiBox.LightV_H, $UiBox.LightU_H)
     
     Set-Utf8Content versions.txt $NewVersions -NoNewline
     Write-Log INFO 'Updated versions.txt.'
@@ -5624,20 +6059,20 @@ Function Sync-Ets2ModRepo {
     #endregion
 
     #region Summary Display
-    Write-Host ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)")
-    If ($Successes + $Failures -eq 0) {Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)"); [Console]::SetCursorPosition(2, [Console]::CursorTop); Write-Host @TextColor "All mods up to date - $TotalStr"}
-    If ($Successes -gt 0)             {Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)"); [Console]::SetCursorPosition(4, [Console]::CursorTop); Write-Host @TextColor "$Successes $S_PluralMod processed successfully - $TotalStr ($DownloadedStr)"}
-    If ($Failures -gt 0)              {Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)"); [Console]::SetCursorPosition(4, [Console]::CursorTop); Write-Host @TextColor "$Failures $F_PluralMod failed to process"}
-    If ($Invalids -gt 0)              {Write-Host -NoNewline ("$([Char]0x2551)".PadRight($Global:UIRowLine.Length - 1) + "$([Char]0x2551)"); [Console]::SetCursorPosition(4, [Console]::CursorTop); Write-Host -ForegroundColor $ColorB "$Invalids $I_PluralMod failed to validate"}
-    If ($Failures + $Invalids -gt 0)  {For ([Byte]$n = 0; $n -lt 2; $n++) {Write-Host ("$([Char]0x2551)".PadRight($Global:UiRowLine.Length - 1) + "$([Char]0x2551)")}; [Console]::SetCursorPosition(2, [Console]::CursorTop - 1); Write-Host @TextColor "Exit and restart the updater to try again"}
+    Write-Host ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV)
+    If ($Successes + $Failures -eq 0) {Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV); [Console]::SetCursorPosition(2, [Console]::CursorTop); Write-Host @TextColor "All mods up to date - $TotalStr"}
+    If ($Successes -gt 0)             {Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV); [Console]::SetCursorPosition(4, [Console]::CursorTop); Write-Host @TextColor "$Successes $S_PluralMod processed successfully - $TotalStr ($DownloadedStr)"}
+    If ($Failures -gt 0)              {Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV); [Console]::SetCursorPosition(4, [Console]::CursorTop); Write-Host @TextColor "$Failures $F_PluralMod failed to process"}
+    If ($Invalids -gt 0)              {Write-Host -NoNewline ($UiBox.DoubleV.PadRight($Global:UIRowLine.Length - 1) + $UiBox.DoubleV); [Console]::SetCursorPosition(4, [Console]::CursorTop); Write-Host -ForegroundColor $ColorB "$Invalids $I_PluralMod failed to validate"}
+    If ($Failures + $Invalids -gt 0)  {For ([Byte]$n = 0; $n -lt 2; $n++) {Write-Host ($UiBox.DoubleV.PadRight($Global:UiRowLine.Length - 1) + $UiBox.DoubleV)}; [Console]::SetCursorPosition(2, [Console]::CursorTop - 1); Write-Host @TextColor "Exit and restart the updater to try again"}
     
     Write-Host $Global:UiRowEnd
     Write-Log INFO 'Session completed. Waiting for user input before continuing to OnExit tasks.'
 
     [Void](Read-KeyPress " Press any key to$(('', " launch $Global:GameNameShort and")[$Global:StartGame]) exit")
     If ($Successes + $Failures -eq 0 -And $Global:StartGame) {
-        If ($Global:GameProcess -NotIn (Get-Process).Name) {
-            Start-Process "steam://launch/$Global:GameAppId"
+        If (!(Test-GameRunning)) {
+            Open-External "steam://launch/$Global:GameAppId"
             Write-Log INFO "Started $Global:GameName."
         }
     }
