@@ -19,6 +19,7 @@ Function FixStartupCrash {
     Write-Host "`e[0m"
 
     If ([Environment]::UserInteractive) {
+        Write-Host "`n`n Press any key to exit."
         Try     {[Void][Console]::ReadKey($True)}
         Finally {Exit}
     }
